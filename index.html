@@ -384,7 +384,8 @@ function simulate(sc, P) {
   const tl = { active: false, started: false, t0: sc.tlesr ? sc.tlesr.t : 1e9, end: sc.tlesr ? sc.tlesr.t + sc.tlesr.dur : 1e9, waveSent: false };
   let waves = [], past = [], lastWaveEnd = -99, pendSec = -1, closingWave = null, prevCF = 0;
   const mkArr = () => new Float32Array(NZ).fill(NaN);
-  let venting = false, refluxing = false, straining = false, recept = 0;
+  let venting = false, refluxing = false, straining = false, recept = 0, ventT0 = -99, ventT1 = -99;
+  const Dcum = new Float64Array(NZ);   // cumulative local fluid displacement (drives the flow texture)
   const rapid = sc.swallows.length > 1 && sc.swallows.some((x, i) => i && x - sc.swallows[i - 1] < 4);
   const V0 = rapid ? 2 : 5;                      // ml per swallow (MRS uses 2 ml)
   const sw = sc.swallows.map(ts => ({ ts, logged: false, holdOn: false, waveMade: false, wave: null, deathZ: null, done: false, injected: 0, entered: 0, entryStart: null, lastIn: -99 }));
@@ -610,7 +611,9 @@ function simulate(sc, P) {
     const exNow = Pg - closeMax;
     let ventNow = false;
     if (exNow > 0 && gas > 0.05) { gas -= 0.6 * DT; ventNow = true; }
-    if (ventNow && !venting) log(t, 'vent');
+    if (ventNow && !venting) { log(t, 'vent'); ventT0 = t; }
+    if (!ventNow && venting) ventT1 = t;
+    if (ventNow) ventT1 = t + 1e-6;
     venting = ventNow;
 
     // pharyngeal bolus delivery: the tongue and pharyngeal constrictors push the swallowed volume into the hypopharynx
@@ -711,6 +714,13 @@ function simulate(sc, P) {
     const run = (dt, depth) => { if (step(dt)) return; if (depth >= 6) { nFail++; return; } run(dt / 2, depth + 1); run(dt / 2, depth + 1); };
     for (let sub = 0; sub < FLOW.nsub; sub++) run(DT / FLOW.nsub, 0);
     pool += toStomachGastric - inflowStep; meal += toStomachBolus;
+    // local mean fluid velocity (cm/s, + = towards the stomach) from the last sub-step's face fluxes
+    const U = new Float32Array(NZ);
+    for (let k = kTop; k <= kBot; k++) {
+      const q = 0.5 * ((k > kTop ? Qf[k] : 0) + Qf[k + 1]);
+      U[k] = A[k] > 0.05 ? clamp(q / A[k], -60, 60) : 0;
+      Dcum[k] += U[k] * DT;
+    }
     stomachBolus += toStomachBolus;
     inflowNow = inflowStep / DT;
     // credit swallowed volume entering the stomach to the swallow that delivered it
@@ -803,7 +813,7 @@ function simulate(sc, P) {
       barrier, grad, ex: exS, his, Pg, Poes, Pth, Pabd, h, gas: Math.max(0, gas), venting, residue,
       waves: waves.map(w => ({ z: w.z, amp: w.amp, type: w.type })).concat(closeFront > -50 ? [{ z: closeFront, amp: 70 * vig, type: 'close' }] : []).concat(sw.flatMap(r => { const u = t - r.ts, zs = []; if (u >= 0.12 && u < 0.33) zs.push(ZS_TOP - 14 * (u - 0.12)); if (u >= 0.6 && u < 2.0) zs.push(Z_UOS - 3.9 * (u - 0.6)); return zs.map(z => ({ z, amp: 90, type: 'prox' })); })), uosP: Puos, bp, closeFront, lesBasal: P.les, segs: [], drops, state, uos, body,
       sacAcid: sc.acid && s >= 1.5, acid: sc.acid, post: sc.post, tl: tl.active, tlOpen: tl.active ? 1 - tlF : 0, col,
-      Ar, ArD, Cg, solid, nFail, Vrefl: VreflNow, inflow: inflowNow, pool, Vtot, Vin: V_in
+      Ar, ArD, Cg, U, D: Float32Array.from(Dcum), recept, ventT0, ventT1, solid, nFail, Vrefl: VreflNow, inflow: inflowNow, pool, Vtot, Vin: V_in
     };
   }
   events.sort((x, y) => x.t - y.t);
@@ -869,6 +879,9 @@ new MutationObserver(onTheme).observe(document.documentElement, { attributes: tr
 // ---------- Colours ----------
 const hex = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
 const mix = (a, b, t) => { const A = hex(a), B = hex(b); return `rgb(${Math.round(lerp(A[0], B[0], t))},${Math.round(lerp(A[1], B[1], t))},${Math.round(lerp(A[2], B[2], t))})`; };
+// mix two colours given as #hex or rgb() strings
+const rgbOf = c => c[0] === '#' ? hex(c) : c.match(/[\d.]+/g).slice(0, 3).map(Number);
+const mixHex = (a, b, t) => { const A = rgbOf(a), B = rgbOf(b); return `rgb(${Math.round(lerp(A[0], B[0], t))},${Math.round(lerp(A[1], B[1], t))},${Math.round(lerp(A[2], B[2], t))})`; };
 const COL = {
   musRelax: '#E6B1A8', musOn: '#A2303B', lesRelax: '#DCC3E4', lesOn: '#6A2A7E', crusRelax: '#D9A79D', crusOn: '#7A2222',
   costalRelax: '#CF9C93', costalOn: '#93353A', mucosa: '#F3CEC8', gastricMuc: '#EAA9A0', stomachWall: '#D4877E',
@@ -909,23 +922,41 @@ function profile(S) {
     const fs = fk * fk * (3 - 2 * fk), Az = S.ArD ? lerp(S.ArD[k0], S.ArD[k1], fs) : 0, cg = S.Cg ? lerp(S.Cg[k0], S.Cg[k1], fk) : 0;
     let r = Math.max(0.3 + dil, 0.28 + Math.sqrt(Math.max(0, Az) / Math.PI)), content = null;
     if (Az > 0.12) content = cg > 0.5 ? 'acid' : (S.solid ? 'solid' : 'liquid');
+    // fluid drawn continuously from the area: it fades in and tapers to a meniscus instead of switching on as a block
+    const fill = (u => u * u * (3 - 2 * u))(clamp((Az - 0.03) / 0.27, 0, 1));
+    const uv = S.U ? lerp(S.U[k0], S.U[k1], fk) : 0, disp = S.D ? lerp(S.D[k0], S.D[k1], fk) : 0;
+    // a belch: gas plugs rise from the cardia to the UOS in about a second, distending the lumen as they pass
+    let gasF = 0;
+    if (S.ventT0 > -50 && S.t - S.ventT1 < 1.6) {
+      for (let j = 0; j < 8; j++) {
+        const tb = S.ventT0 + j * 0.45;
+        if (tb > S.ventT1 || tb > S.t) break;
+        const zb = S.lesBot + 16 * (S.t - tb);
+        if (zb > Z_UOS + 1.5) continue;
+        gasF = Math.max(gasF, Math.exp(-(((z - zb) / 1.1) ** 2)) * clamp((zb - S.lesBot) / 0.8, 0, 1));
+      }
+    }
+    if (gasF > 0.02 && z < Z_UOS + 0.8) { r = Math.max(r, lerp(r, 0.72, gasF)); if (!content && gasF > 0.3) content = 'gas'; }
     const a = z <= S.lesTop ? z - Et : (z - Z_UOS * kk) / (1 - kk);
     const inL = a >= lesAnB && a <= lesAnT;
     const bump = inL ? Math.pow(Math.max(0, Math.sin(Math.PI * (a - lesAnB) / 3.5)), 0.7) : 0;
     let w = 0.38 + 0.12 * bump + (z > S.lesTop ? 0.3 * Math.max(0, kk) : 0);
     const lp = (inL && S.closeFront > -50) ? (z > S.closeFront ? S.lesBasal * 1.4 : S.lesBasal * 0.08) : S.lesP;
     let act = inL ? clamp(lp / 32, 0, 1) * bump : 0.06;
-    if (S.venting && z < Z_UOS - 0.6 && !content) { r = Math.max(r, 0.55); content = 'gas'; }
     // pharynx above the cricopharyngeus: a wider, thin-walled funnel
     const ph = clamp((z - Z_UOS - 0.4) / 2.2, 0, 1);
     if (ph > 0) { if (!content) r = Math.max(r, 0.3 + 0.75 * ph); w = lerp(w, 0.24, ph); if (!content) content = 'air'; }
     const uosB = Math.exp(-(((z - Z_UOS) / 0.55) ** 2)), uosA = clamp((S.uosP ?? 70) / 110, 0, 1);
     w += 0.24 * uosB;
     if (!content) r *= 1 - 0.85 * clamp((S.uosP ?? 70) / 60, 0, 1) * uosB;
+    // a contraction squeezes inwards: the mucosal core folds tighter and, with muscle volume conserved below,
+    // the wall thickens towards the lumen while the outer contour narrows slightly (no bead-like bulge)
+    let gW = 0;
     for (const wv of S.waves) {
       const g = Math.exp(-(((z - wv.z) / 0.8) ** 2));
-      w += 0.35 * g; act = Math.max(act, g * clamp(wv.amp / 80, 0.3, 1));
+      gW = Math.max(gW, g * clamp(wv.amp / 80, 0.3, 1)); act = Math.max(act, g * clamp(wv.amp / 80, 0.3, 1));
     }
+    if (gW > 0 && fill < 0.5) r *= 1 - 0.3 * gW * (1 - fill);
     // loss of tone is visible before any bolus arrives: the clenched lumen unfurls slightly and the wall softens a little
     if (bump > 0) {
       const rel = clamp(1 - lp / Math.max(1, S.lesBasal), 0, 1);
@@ -937,7 +968,9 @@ function profile(S) {
     const thin = (ww) => Math.sqrt(r * r + ww * (ww + 2 * r0)) - r;
     w = thin(w);
     const wRthin = thin(wRest);
-    out.push({ z, r, w, wR: wRthin, act, lp, content, bump, uosB, uosA, a: a - s, xc: xcOf(z, S.hz) });
+    // the free surface is a rounded meniscus: the fluid's width rises quickly as the column begins (domed end, not a point)
+    const rf = fill > 0 ? Math.min(r, Math.sqrt(Math.max(0, Az) / Math.PI) + 0.28) * Math.pow(fill, 0.35) : 0;
+    out.push({ z, r, w, wR: wRthin, act, lp, content, bump, uosB, uosA, a: a - s, xc: xcOf(z, S.hz), fill, rf, cg, uv, disp, gasF });
   }
   return out;
 }
@@ -961,7 +994,7 @@ function gastroPath(ctx, g, open) {
   ctx.moveTo(...PT(g.ocR, g.zc));
   if (g.sac) {
     ctx.bezierCurveTo(...PT(g.ocR + 0.02, g.zc - 0.45 * (g.zc - m)), ...PT(g.pw + bul, mid + 0.15 * (g.zc - m)), ...PT(g.pw, m + 0.1));
-    ctx.bezierCurveTo(...PT(g.pw + 0.4, m - 0.6), ...PT(2.0, m + 0.4), ...PT(3.0, 0.5 + m));
+    ctx.bezierCurveTo(...PT(g.pw + 0.4, m - 0.6), ...PT(2.0, m + 0.4), ...PT(3.0, 0.5 + m + 0.6 * (g.fe || 0)));
   } else {
     const f = g.flap, L = g.lift, cR = g.ocR, zc = g.zc;
     // rest: wall climbs steeply beside the oesophagus (acute angle of His); lifted: smooth cone opening down into the fundus
@@ -970,9 +1003,9 @@ function gastroPath(ctx, g, open) {
     const p1 = [lerp(cR + 0.8, 1.9, L), lerp(Math.min(zc + 1.9, m + 0.1), m - 0.5, L)];
     const b1 = [lerp(cR + 1.0, 2.4, L), lerp(Math.min(zc + 2.3, m + 0.45), m - 0.2, L)];
     ctx.bezierCurveTo(...PT(a1[0], a1[1]), ...PT(a2[0], a2[1]), ...PT(p1[0], p1[1]));
-    ctx.bezierCurveTo(...PT(b1[0], b1[1]), ...PT(2.5, 0.5 + m), ...PT(3.0, 0.5 + m));
+    ctx.bezierCurveTo(...PT(b1[0], b1[1]), ...PT(2.5, 0.5 + m + 0.5 * g.fe), ...PT(3.0, 0.5 + m + 0.6 * (g.fe || 0)));
   }
-  ctx.bezierCurveTo(...PT(4.9, 0.6 + m), ...PT(6.9, -1.0 + m), ...PT(6.8, -3.8 + m));
+  { const fe = g.fe || 0; ctx.bezierCurveTo(...PT(4.9 + 0.5 * fe, 0.6 + m + fe), ...PT(6.9 + fe, -1.0 + m + 0.5 * fe), ...PT(6.8 + 0.6 * fe, -3.8 + m)); }
   ctx.bezierCurveTo(...PT(6.7, -7.2 + m), ...PT(5.6, -10.3 + m), ...PT(2.8, -11.0 + m));
   ctx.bezierCurveTo(...PT(0.8, -11.5 + m), ...PT(-0.9, -10.4 + m), ...PT(-1.9, -9.35 + m));
   ctx.lineTo(...PT(-2.3, -9.4 + m));
@@ -1504,9 +1537,18 @@ function drawAnat(S) {
   const ci = sac ? pw : outerAt(prof, hz);
   const cw = 0.6 + 0.25 * crusAct, hw = ci + cw;
   const crC = mix(COL.crusRelax, COL.crusOn, crusAct);
-  const g = { m, zc, ocL, ocR, sac, pw, s: S.s, flap: S.flap, lift: liftE, slope: (xcOf(zc - 0.5, hz) - xcOf(zc, hz)) / 0.5 };
+  const g = { m, zc, ocL, ocR, sac, pw, s: S.s, flap: S.flap, lift: liftE, slope: (xcOf(zc - 0.5, hz) - xcOf(zc, hz)) / 0.5, fe: 0.16 * (S.recept || 0) };
   const level = -4.4;   // gastric contents fill the stomach to about halfway
-  const liquidSurf = x => level + m + 0.06 * Math.sin(1.4 * x - 1.3 * S.t) + 0.03 * Math.sin(3.1 * x + 2.1 * S.t);
+  // gastric surface: a slow sway, plus a damped ripple spreading from where each swallowed bolus lands
+  const liquidSurf = x => {
+    let v = level + m + 0.06 * Math.sin(1.4 * x - 1.3 * S.t) + 0.03 * Math.sin(3.1 * x + 2.1 * S.t);
+    for (const d of S.drops || []) {
+      if (d.since < 0.5 || d.since > 6) continue;
+      const u = d.since - 0.5, dx = Math.abs(x - 1.6);
+      v += 0.16 * Math.min(1, d.frac) * Math.exp(-u / 1.6) * Math.exp(-dx * 0.22) * Math.sin(2.4 * dx - 5.5 * u) * clamp(u / 0.25, 0, 1);
+    }
+    return v;
+  };
   const acidInSac = S.sacAcid && sac;
   const pocketOnPool = S.acid && !acidInSac;
   const pocketTop = x => {
@@ -1692,16 +1734,13 @@ function drawAnat(S) {
     const lesW = clamp(p.bump * 3, 0, 1);
     const mc = lesW > 0 ? mix(COL.musRelax, COL.musOn, a) : mix(COL.musRelax, COL.musOn, a);
     const lc2 = mix(COL.lesRelax, COL.lesOn, clamp(p.lp / 32, 0, 1));
-    const wc = p.bump > 0.02 ? lc2 : (p.uosB > 0.15 ? mix(COL.musRelax, COL.crusOn, lerp(a, p.uosA, clamp(p.uosB * 1.4, 0, 1))) : mc);
+    const bodyC = p.uosB > 0.15 ? mix(COL.musRelax, COL.crusOn, lerp(a, p.uosA, clamp(p.uosB * 1.4, 0, 1))) : mc;
+    const lesBl = (u => u * u * (3 - 2 * u))(clamp(p.bump / 0.35, 0, 1));
+    const wc = lesBl > 0 ? mixHex(bodyC, lc2, lesBl) : bodyC;
     gL.addColorStop(tt, wc);
     gR.addColorStop(tt, wc);
-    let lc;
-    if (p.content === 'liquid') lc = COL.liquid;
-    else if (p.content === 'solid') lc = COL.solid;
-    else if (p.content === 'acid') lc = COL.acid;
-    else if (p.content === 'gas') lc = COL.gas;
-    else if (p.content === 'air') lc = '#F4E4E0';
-    else lc = mix(COL.mucosa, COL.residue, S.residue * 0.75 * (p.z < zc + 9 ? 1 : 0));
+    // acid coating after reflux: a tint that fades out with height rather than stopping at a line
+    const lc = p.content === 'air' ? '#F4E4E0' : mix(COL.mucosa, COL.residue, S.residue * 0.6 * clamp((zc + 11 - p.z) / 5, 0, 1));
     gM.addColorStop(tt, lc);
   }
   const poly = (f1, f2) => {
@@ -1715,46 +1754,125 @@ function drawAnat(S) {
   poly(q => q.xc - q.r, q => q.xc + q.r); ctx.fillStyle = gM; ctx.fill();
   // the collapsed lumen: a slit down the middle of the mucosal core wherever nothing is passing
   ctx.strokeStyle = 'rgba(160,82,82,0.45)'; ctx.lineWidth = 1.2; ctx.beginPath();
-  { let on = false; for (const q of prof) { const empty = !q.content && q.r > 0.12; if (empty) { on ? ctx.lineTo(X(q.xc), Y(q.z)) : ctx.moveTo(X(q.xc), Y(q.z)); on = true; } else on = false; } }
+  { let on = false; for (const q of prof) { const empty = q.fill < 0.15 && q.gasF < 0.15 && q.content !== 'air' && q.r > 0.12; if (empty) { on ? ctx.lineTo(X(q.xc), Y(q.z)) : ctx.moveTo(X(q.xc), Y(q.z)); on = true; } else on = false; } }
   ctx.stroke();
   const edge = (f, col, lw) => { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); prof.forEach((q, i) => { const x = X(f(q)), y = Y(q.z); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke(); };
   edge(q => q.xc - q.r - q.w, 'rgba(110,40,45,0.4)', 1);
   edge(q => q.xc + q.r + q.wR, 'rgba(110,40,45,0.4)', 1);
   edge(q => q.xc - q.r - q.w * 0.55, 'rgba(255,255,255,0.22)', 1.5);
+  // ---- lumen contents: one continuous body of fluid, drawn from the computed area and contents ----
+  {
+    const joinR = (S.h > 0.3 && !acidInSac) || streams.length > 0;   // fluid continues below the cardia (refluxate body or bolus jet)
+    const XF = 0.6;                            // cross-fade length (cm) between the column and the gastric body
+    const fl = prof.map(q => {
+      const gas = q.gasF > q.fill;
+      let al = gas ? clamp(q.gasF * 1.4, 0, 1) : clamp(q.fill * 1.25, 0, 1);
+      if (joinR && !gas && q.z < zc + XF) al *= Math.sqrt(clamp((q.z - zc) / XF, 0, 1));
+      return { q, gas, rr: gas ? q.r * 0.92 * clamp(q.gasF * 1.3, 0, 1) : q.rf, al };
+    });
+    if (fl.some(f => f.rr > 0.02)) {
+      const gF = ctx.createLinearGradient(0, y0, 0, y1);
+      const bolusC = hex(S.solid ? COL.solid : COL.liquid), acidC = [206, 218, 92], gasC = hex(COL.gas);
+      for (const f of fl) {
+        const tt = clamp((Y(f.q.z) - y0) / span, 0, 1);
+        const c = f.gas ? gasC : bolusC.map((v, i) => Math.round(v + (acidC[i] - v) * clamp(f.q.cg, 0, 1)));
+        gF.addColorStop(tt, `rgba(${c[0]},${c[1]},${c[2]},${(0.93 * f.al).toFixed(3)})`);
+      }
+      const fpoly = () => {
+        ctx.beginPath();
+        fl.forEach((f, i) => { const x = X(f.q.xc - f.rr), y = Y(f.q.z); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+        for (let i = fl.length - 1; i >= 0; i--) ctx.lineTo(X(fl[i].q.xc + fl[i].rr), Y(fl[i].q.z));
+        ctx.closePath();
+      };
+      ctx.save(); fpoly(); ctx.fillStyle = gF; ctx.fill(); ctx.clip();
+      // cylindrical shading: darker against each wall, a soft highlight a third of the way across
+      const side = (k, col, lw) => {
+        ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); let on = false;
+        for (const f of fl) { if (f.rr < 0.04) { on = false; continue; } const x = X(f.q.xc + k * f.rr), y = Y(f.q.z); on ? ctx.lineTo(x, y) : ctx.moveTo(x, y); on = true; }
+        ctx.stroke();
+      };
+      // shading fades out where the column joins the gastric body, so there is no line at the cardia
+      const shade = (rgb, a) => {
+        if (!joinR) return `rgba(${rgb},${a})`;
+        const sg = ctx.createLinearGradient(0, Y(zc), 0, Y(zc + XF + 0.4));
+        sg.addColorStop(0, `rgba(${rgb},0)`); sg.addColorStop(1, `rgba(${rgb},${a})`);
+        return sg;
+      };
+      side(-1, shade('25,45,80', 0.18), 0.34 * PX); side(1, shade('25,45,80', 0.18), 0.34 * PX);
+      side(-0.4, shade('255,255,255', 0.24), 2.4);
+      // flow texture: faint streaks carried at the computed local velocity, so they race, slow or stand still with the fluid
+      ctx.lineCap = 'round';
+      for (const [off, sp, sh] of [[-0.12, 0.62, 0], [0.34, 0.9, 0.45]]) {
+        let seg = null;
+        const flush = () => { if (seg && seg.pts.length > 1) { ctx.strokeStyle = `rgba(255,255,255,${seg.a.toFixed(3)})`; ctx.lineWidth = 1.6; ctx.beginPath(); seg.pts.forEach((p2, i) => i ? ctx.lineTo(p2[0], p2[1]) : ctx.moveTo(p2[0], p2[1])); ctx.stroke(); } seg = null; };
+        for (const f of fl) {
+          const ph = (f.q.z + f.q.disp) / sp + sh, on = !f.gas && f.rr > 0.14 && (ph - Math.floor(ph)) < 0.32;
+          if (!on) { flush(); continue; }
+          const a = (0.12 + 0.36 * clamp(Math.abs(f.q.uv) / 4, 0, 1)) * f.al;
+          if (!seg) seg = { pts: [], a };
+          seg.a = Math.max(seg.a, a);
+          seg.pts.push([X(f.q.xc + off * f.rr), Y(f.q.z)]);
+        }
+        flush();
+      }
+      // gas plugs: a pale rim so the bubble reads as gas, not liquid
+      ctx.strokeStyle = 'rgba(140,160,175,0.55)'; ctx.lineWidth = 1;
+      for (const k of [-1, 1]) { ctx.beginPath(); let on = false; for (const f of fl) { if (!f.gas || f.rr < 0.1) { on = false; continue; } const x = X(f.q.xc + k * (f.rr - 0.02)), y = Y(f.q.z); on ? ctx.lineTo(x, y) : ctx.moveTo(x, y); on = true; } ctx.stroke(); }
+      ctx.lineCap = 'butt';
+      ctx.restore();
+    }
+  }
   // bolus stream into the stomach, continuous with the lumen: same colour, starts at the lumen's own width
   for (const st of streams) {
     const { d, colr, px, pz } = st;
-    const wT = Math.max(0.12, last.r), wB = d.kind === 'solid' ? 0.3 : 0.2, mz = (zc + pz) / 2;
+    // the jet leaving the open cardia: same translucent fluid as the lumen, narrowing as it falls and fading into the meal
+    const wT = Math.max(0.1, last.rf || last.r * 0.7), wB = d.kind === 'solid' ? 0.3 : 0.16, mz = (zc + pz) / 2;
     const midX = lerp(xC, px, 0.5) + 0.3;
+    const c = hex(colr);
     ctx.save(); gastroPath(ctx, g, false); ctx.rect(X(xC - 1.5), 0, 3 * PX, Y(zc) + 1); ctx.clip('nonzero');
-    ctx.fillStyle = colr;
-    ctx.beginPath();
-    ctx.moveTo(...PT(xC - wT, zc + 0.08));
-    ctx.bezierCurveTo(...PT(xC - wT, zc - 0.5), ...PT(midX - (wT + wB) / 2, mz + 0.4), ...PT(midX - (wT + wB) / 2, mz));
-    ctx.quadraticCurveTo(...PT(px - wB - 0.15, pz + 0.6), ...PT(px - wB, pz));
-    ctx.lineTo(...PT(px + wB, pz));
-    ctx.quadraticCurveTo(...PT(px + wB + 0.15, pz + 0.6), ...PT(midX + (wT + wB) / 2, mz));
-    ctx.bezierCurveTo(...PT(midX + (wT + wB) / 2, mz + 0.4), ...PT(xC + wT, zc - 0.5), ...PT(xC + wT, zc + 0.08));
-    ctx.closePath(); ctx.fill();
+    const jg = ctx.createLinearGradient(0, Y(zc + 0.6), 0, Y(pz));
+    const fz = clamp(0.6 / Math.max(0.6, zc + 0.6 - pz), 0.01, 0.5);   // cross-fade with the lumen fluid over the last 0.6 cm
+    jg.addColorStop(0, `rgba(${c[0]},${c[1]},${c[2]},0)`); jg.addColorStop(fz * 0.5, `rgba(${c[0]},${c[1]},${c[2]},0.66)`); jg.addColorStop(fz, `rgba(${c[0]},${c[1]},${c[2]},0.93)`); jg.addColorStop(0.7, `rgba(${c[0]},${c[1]},${c[2]},0.8)`); jg.addColorStop(1, `rgba(${c[0]},${c[1]},${c[2]},0.25)`);
+    const jet = () => {
+      const zt = zc + 0.6, xt = xcf(zt);
+      ctx.beginPath();
+      ctx.moveTo(...PT(xt - wT, zt));
+      ctx.lineTo(...PT(xC - wT, zc + 0.1));
+      ctx.bezierCurveTo(...PT(xC - wT, zc - 0.5), ...PT(midX - (wT + wB) / 2, mz + 0.4), ...PT(midX - (wT + wB) / 2, mz));
+      ctx.quadraticCurveTo(...PT(px - wB - 0.15, pz + 0.6), ...PT(px - wB * 0.4, pz - 0.1));
+      ctx.lineTo(...PT(px + wB * 0.4, pz - 0.1));
+      ctx.quadraticCurveTo(...PT(px + wB + 0.15, pz + 0.6), ...PT(midX + (wT + wB) / 2, mz));
+      ctx.bezierCurveTo(...PT(midX + (wT + wB) / 2, mz + 0.4), ...PT(xC + wT, zc - 0.5), ...PT(xC + wT, zc + 0.1));
+      ctx.lineTo(...PT(xt + wT, zt));
+      ctx.closePath();
+    };
+    jet(); ctx.fillStyle = jg; ctx.fill();
+    ctx.save(); jet(); ctx.clip();
+    { const eg = ctx.createLinearGradient(0, Y(zc + 0.6), 0, Y(zc)); eg.addColorStop(0, 'rgba(25,45,80,0)'); eg.addColorStop(1, 'rgba(25,45,80,0.16)'); ctx.strokeStyle = eg; } ctx.lineWidth = 0.22 * PX; jet(); ctx.stroke();
     if (d.kind === 'liquid') {
-      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      // streaks running down the jet
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 1.5; ctx.lineCap = 'round';
       for (let j = 0; j < 4; j++) {
-        const f = ((S.t * 1.6 + j * 0.25) % 1), qx = lerp(lerp(xC, midX, f), lerp(midX, px, f), f), qz = lerp(lerp(zc, mz, f), lerp(mz, pz, f), f);
-        ctx.beginPath(); ctx.arc(X(qx), Y(qz), 2, 0, Math.PI * 2); ctx.fill();
+        const f0 = ((S.t * 1.6 + j * 0.25) % 1), f1 = Math.min(1, f0 + 0.08);
+        const at = f => [lerp(lerp(xC, midX, f), lerp(midX, px, f), f), lerp(lerp(zc, mz, f), lerp(mz, pz, f), f)];
+        const p0 = at(f0), p1 = at(f1);
+        ctx.beginPath(); ctx.moveTo(...PT(p0[0], p0[1])); ctx.lineTo(...PT(p1[0], p1[1])); ctx.stroke();
       }
+      ctx.lineCap = 'butt';
     }
+    ctx.restore();
     ctx.restore();
   }
 
   // reflux drawn as ONE body of liquid: the surface of the gastric contents (acid pocket where present) rises smoothly
   // into a mound that becomes the column, passes through the open cardia and runs up the oesophagus to a meniscus
-  if ((S.h > 0.3 || S.venting) && !acidInSac) {   // with a hernia the acid already sits in the sac directly below the LES
-    const isAcid = S.h > 0.3;
+  if (S.h > 0.3 && !acidInSac) {   // with a hernia the acid already sits in the sac directly below the LES
+    const isAcid = true;
     const onPocket = pocketOnPool && isAcid;
     const surfTop = x => onPocket ? level + m + pocketTop(x) : liquidSurf(x);
-    const wT = Math.max(0.16, last.r), bx = 1.9, bw = 1.5;
-    const zTop = isAcid ? zc + S.h : zc + 7;
-    const up = prof.filter(q => q.z >= zc - 0.001 && q.z <= zTop + 0.001).reverse();   // bottom to top
+    const wT = Math.max(0.16, last.rf || last.r), bx = 1.9, bw = 1.5;
+    const zTop = zc + 0.6;   // above this the column is drawn by the fluid layer; the two cross-fade over the neck
+    const up = prof.filter(q => q.z >= zc - 0.001 && q.z <= zTop + 0.001).map(q => ({ xc: q.xc, r: Math.max(q.rf, 0.12), z: q.z })).reverse();
     const wob = 0.06 * Math.sin(5.5 * S.t) + 0.04 * Math.sin(8.3 * S.t + 1);
     const r0c = up[0] ? up[0].r : wT;
     const body = (withPool) => {
@@ -1764,7 +1882,7 @@ function drawAnat(S) {
       ctx.bezierCurveTo(...PT(bx + bw * 0.3, surfTop(bx + bw) + 0.05), ...PT(xC + wT + 0.1, zc - 0.9), ...PT(xC + r0c, zc));
       for (const q of up) ctx.lineTo(X(q.xc + q.r), Y(q.z));
       const qt = up.length ? up[up.length - 1] : { xc: xC, r: wT, z: zc };
-      ctx.quadraticCurveTo(X(qt.xc), Y(qt.z + 0.22 + wob), X(qt.xc - qt.r), Y(qt.z));
+      ctx.lineTo(X(qt.xc - qt.r), Y(qt.z));
       for (let i = up.length - 1; i >= 0; i--) ctx.lineTo(X(up[i].xc - up[i].r), Y(up[i].z));
       ctx.bezierCurveTo(...PT(xC - wT - 0.1, zc - 0.9), ...PT(bx - bw * 0.3, surfTop(bx - bw) + 0.05), ...PT(bx - bw, surfTop(bx - bw)));
       for (let x = bx - bw; x > -3; x -= 0.1) ctx.lineTo(X(x), Y(surfTop(x)));
@@ -1778,7 +1896,7 @@ function drawAnat(S) {
     const yT = Y(zTop), yS = Y(surfTop(bx)), yB = Y(level + m);
     const fg = ctx.createLinearGradient(0, yT, 0, yB);
     const sStop = clamp((yS - yT) / Math.max(1, yB - yT), 0.05, 0.98);
-    if (isAcid) { fg.addColorStop(0, 'rgba(206,218,92,0.94)'); fg.addColorStop(sStop, onPocket ? 'rgba(211,222,98,0.94)' : 'rgba(184,198,72,0.94)'); fg.addColorStop(1, onPocket ? 'rgba(194,207,80,0.92)' : 'rgba(122,140,38,0.97)'); }
+    if (isAcid) { { const fz = clamp(0.6 * PX / Math.max(1, yB - yT), 0.002, 0.5); fg.addColorStop(0, 'rgba(206,218,92,0)'); fg.addColorStop(fz * 0.5, 'rgba(206,218,92,0.66)'); fg.addColorStop(fz, 'rgba(206,218,92,0.94)'); } fg.addColorStop(sStop, onPocket ? 'rgba(211,222,98,0.94)' : 'rgba(184,198,72,0.94)'); fg.addColorStop(1, onPocket ? 'rgba(194,207,80,0.92)' : 'rgba(122,140,38,0.97)'); }
     else { fg.addColorStop(0, '#F4F7F9'); fg.addColorStop(sStop, '#EEF2F5'); fg.addColorStop(1, '#B8C648'); }
     ctx.fillStyle = fg; ctx.fill();
     // the gastric folds show through the refluxate exactly as they do through the gastric contents
@@ -1796,10 +1914,7 @@ function drawAnat(S) {
     ctx.beginPath(); ctx.moveTo(X(-3), 0); ctx.lineTo(X(8), 0);
     for (let x = 8; x >= -3; x -= 0.1) ctx.lineTo(X(x), Y(surfTop(x) + 0.12));
     ctx.closePath(); ctx.clip();
-    const ed = isAcid ? '120,134,24' : '150,168,182';
-    const eg = ctx.createLinearGradient(0, Y(zc - 0.3), 0, Y(zc + 0.9));
-    eg.addColorStop(0, `rgba(${ed},0)`); eg.addColorStop(1, `rgba(${ed},0.3)`);
-    body(false); ctx.strokeStyle = eg; ctx.lineWidth = 5; ctx.stroke();
+    // (the column's wall shading is drawn by the fluid layer above the cardia)
     const moving = S.ex > 0 || S.venting;
     const rate = S.venting ? 1 : clamp(S.ex / 12, 0.2, 1);
     const flowLine = off => {
@@ -1860,10 +1975,11 @@ function drawAnat(S) {
   }
 
   // fibre orientation inside the LES (one colour, hatching shows derivation)
-  ctx.strokeStyle = 'rgba(255,255,255,0.28)'; ctx.lineWidth = 1;
+  ctx.lineWidth = 1;
   for (let i = 0; i < prof.length; i += 4) {
     const q = prof[i];
-    if (q.bump < 0.15 || q.a < -2 || q.a > 1.5) continue;
+    if (q.bump < 0.05 || q.a < -2 || q.a > 1.5) continue;
+    ctx.strokeStyle = `rgba(255,255,255,${(0.28 * clamp((q.bump - 0.05) / 0.4, 0, 1)).toFixed(3)})`;
     const y = Y(q.z);
     ctx.beginPath(); ctx.moveTo(X(q.xc - q.r - q.w) + 2, y); ctx.lineTo(X(q.xc - q.r) - 2, y); ctx.stroke();
     if (q.a > 0) { ctx.beginPath(); ctx.moveTo(X(q.xc + q.r) + 2, y); ctx.lineTo(X(q.xc + q.r + q.wR) - 2, y); ctx.stroke(); }
@@ -1988,14 +2104,6 @@ function drawAnat(S) {
     ctx.lineCap = 'butt';
   }
 
-  // gas bubbles venting
-  if (S.venting) {
-    ctx.fillStyle = COL.gas; ctx.strokeStyle = '#8FA2AF'; ctx.lineWidth = 0.8;
-    for (let j = 0; j < 8; j++) {
-      const zz = zc - 1 + ((S.t * 9 + j * 2.7) % (Z_UOS - zc));
-      ctx.beginPath(); ctx.arc(X(xcf(zz) + 0.12 * Math.sin(j * 2 + S.t * 3)), Y(zz), 0.16 * PX, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    }
-  }
 
   // hiatus reference and ruler
   ctx.setLineDash([4, 4]); ctx.strokeStyle = theme.muted; ctx.globalAlpha = 0.5; ctx.lineWidth = 1;
@@ -2989,11 +3097,31 @@ resim(false);
 setPlay(playing);
 let last = performance.now();
 const drawErrSeen = {};
+// smooth playback: blend the two stored frames either side of the current time, so motion is continuous at any
+// speed and on any display refresh rate (stored frames are 50 per second)
+function lerpSnap(a, b, f) {
+  if (!b || f <= 0.001) return a;
+  if (f >= 0.999) return b;
+  const o = {}, nearB = f >= 0.5;
+  for (const k in a) {
+    const va = a[k], vb = b[k];
+    if (typeof va === 'number' && typeof vb === 'number') {
+      o[k] = (va < -50 || vb < -50) ? (nearB ? vb : va) : va + (vb - va) * f;   // −99 sentinels are never blended
+    } else if (va instanceof Float32Array && vb instanceof Float32Array && va.length === vb.length) {
+      const r = new Float32Array(va.length);
+      for (let i = 0; i < va.length; i++) { const x = va[i], y = vb[i]; r[i] = (x !== x || y !== y) ? (nearB ? y : x) : x + (y - x) * f; }
+      o[k] = r;
+    } else if (k === 'waves' && Array.isArray(va) && Array.isArray(vb) && va.length === vb.length && va.every((w, i) => w.type === vb[i].type)) {
+      o[k] = va.map((w, i) => ({ ...w, z: w.z + (vb[i].z - w.z) * f, amp: w.amp + (vb[i].amp - w.amp) * f }));
+    } else o[k] = nearB ? vb : va;
+  }
+  return o;
+}
 function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000); last = now;
   if (playing) { t += dt * speed; if (t > sim.dur) t = 0; }
-  const idx = clamp(Math.round(t / DT), 0, sim.snaps.length - 1);
-  const S = sim.snaps[idx];
+  const fi = clamp(t / DT, 0, sim.snaps.length - 1), i0 = Math.floor(fi);
+  const S = lerpSnap(sim.snaps[i0], sim.snaps[Math.min(sim.snaps.length - 1, i0 + 1)], fi - i0);
   // a drawing error must never stop the loop (it used to leave the page blank with no way back);
   // each part is isolated so one failing overlay does not blank the rest
   const safe = (name, fn) => { try { fn(); } catch (e) { if (!drawErrSeen[name]) { drawErrSeen[name] = 1; console.error('draw error in ' + name + ':', e); } } };
