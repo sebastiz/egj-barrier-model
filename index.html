@@ -2270,6 +2270,9 @@ function ringGeom(nr, nseg) {
   const g = new THREE.BufferGeometry(), nv = nr * (nseg + 1);
   g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(nv * 3), 3));
   g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(nv * 3), 3));
+  const uv = new Float32Array(nv * 2);
+  for (let i = 0; i < nr; i++) for (let j = 0; j <= nseg; j++) { const o = (i * (nseg + 1) + j) * 2; uv[o] = j / nseg; uv[o + 1] = i / Math.max(1, nr - 1); }
+  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   const idx = [];
   for (let i = 0; i < nr - 1; i++) for (let j = 0; j < nseg; j++) {
     const a = i * (nseg + 1) + j, b = a + 1, c = a + nseg + 1, d = c + 1;
@@ -2328,12 +2331,73 @@ function varTubeGeom(pts, nsec, nseg, radFn) {
   return g;
 }
 
+// ---------- procedural tissue textures: periodic height fields turned into normal maps ----------
+function pnoise(x, y, px, py, seed) {
+  const h = (i, j) => { i = ((i % px) + px) % px; j = ((j % py) + py) % py; const n = Math.sin(i * 127.1 + j * 311.7 + seed * 74.7) * 43758.5453; return n - Math.floor(n); };
+  const xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi, sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+  return lerp(lerp(h(xi, yi), h(xi + 1, yi), sx), lerp(h(xi, yi + 1), h(xi + 1, yi + 1), sx), sy);
+}
+// fractal noise, periodic on the unit square; fu, fv are integer base frequencies across u and v
+function fbm(u, v, fu, fv, seed, oct = 4) { let a = 0, amp = 0.5; for (let o = 0; o < oct; o++) { const k = 1 << o; a += amp * pnoise(u * fu * k, v * fv * k, fu * k, fv * k, seed + o); amp *= 0.5; } return a; }
+function normalTex(N, hf, strength, rep) {
+  const H = new Float32Array(N * N);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) H[y * N + x] = hf(x / N, y / N);
+  const c = document.createElement('canvas'); c.width = c.height = N;
+  const ctx = c.getContext('2d'), img = ctx.createImageData(N, N);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const hx = H[y * N + (x + 1) % N] - H[y * N + (x + N - 1) % N], hy = H[((y + 1) % N) * N + x] - H[((y + N - 1) % N) * N + x];
+    const nx = -hx * strength, ny = hy * strength, l = Math.hypot(nx, ny, 1), o = (y * N + x) * 4;
+    img.data[o] = (nx / l * 0.5 + 0.5) * 255; img.data[o + 1] = (ny / l * 0.5 + 0.5) * 255; img.data[o + 2] = (1 / l * 0.5 + 0.5) * 255; img.data[o + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rep[0], rep[1]); t.anisotropy = 4;
+  return t;
+}
+function tissueTextures() {
+  const TAU = Math.PI * 2;
+  return {
+    // smooth muscle bundles: parallel fascicles with wandering edges (lines run along v)
+    fibre: normalTex(256, (u, v) => 0.55 * Math.sin(TAU * (u * 40 + 0.6 * fbm(u, v, 3, 2, 1))) * (0.4 + 0.6 * fbm(u, v, 8, 2, 4)) + 0.5 * fbm(u, v, 64, 4, 7, 2), 1.4, [1, 1]),
+    // squamous mucosa: fine cobbled surface with faint longitudinal ridges
+    mucosa: normalTex(256, (u, v) => 0.6 * fbm(u, v, 12, 12, 11) + 0.25 * Math.sin(TAU * (u * 12 + 0.4 * fbm(u, v, 2, 2, 3))), 3.0, [1, 1]),
+    // gastric rugae: thick wandering ridges along the long axis, with gastric-pit stipple
+    rugae: normalTex(256, (u, v) => 0.9 * Math.pow(0.5 + 0.5 * Math.sin(TAU * (u * 9 + 1.1 * fbm(u, v, 2, 3, 21))), 2.5) + 0.25 * fbm(u, v, 32, 32, 25, 2), 2.6, [1, 1]),
+    // liquid: soft streaks drawn out along the flow
+    fluid: normalTex(128, (u, v) => fbm(u, v, 6, 1, 31, 3), 1.6, [1, 1]),
+    // cut surface of tissue
+    cut: normalTex(128, (u, v) => fbm(u, v, 16, 16, 41, 3), 2.0, [1, 1])
+  };
+}
+
+// lighting environment for image-based reflections: a soft studio dome with a large key softbox and a rim strip
+function studioEnv(renderer) {
+  const es = new THREE.Scene(), g = new THREE.SphereGeometry(40, 48, 24), pa = g.attributes.position, col = new Float32Array(pa.count * 3);
+  for (let i = 0; i < pa.count; i++) {
+    const y = pa.getY(i) / 40, t = clamp(y * 0.5 + 0.5, 0, 1);
+    const c = t > 0.5 ? [lerp(0.32, 0.6, (t - 0.5) * 2), lerp(0.3, 0.58, (t - 0.5) * 2), lerp(0.29, 0.56, (t - 0.5) * 2)] : [lerp(0.05, 0.32, t * 2), lerp(0.04, 0.3, t * 2), lerp(0.035, 0.29, t * 2)];
+    col.set(c, i * 3);
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  es.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ side: THREE.BackSide, vertexColors: true })));
+  const panel = (w, h, pos, k, tint = [1, 1, 1]) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide })); m.material.color.setRGB(k * tint[0], k * tint[1], k * tint[2]); m.position.set(...pos); m.lookAt(0, 0, 0); es.add(m); };
+  panel(22, 14, [12, 22, 24], 4);                 // key softbox, above and in front
+  panel(6, 30, [-30, 6, -14], 3.2, [1, 0.93, 0.88]); // warm rim strip behind-left
+  panel(16, 8, [-18, 4, 26], 1.4);                // fill
+  const pm = new THREE.PMREMGenerator(renderer);
+  const tex = pm.fromScene(es, 0.03).texture;
+  pm.dispose();
+  return tex;
+}
+
 function init3D() {
   if (typeof THREE === 'undefined' || !THREE.OrbitControls) return null;
   const host = document.getElementById('stage3d');
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
   renderer.localClippingEnabled = true;
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 0.92;
+  renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   host.insertBefore(renderer.domElement, host.firstChild);
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(30, AW / AH, 0.1, 300);
@@ -2341,39 +2405,100 @@ function init3D() {
   controls.enableDamping = true; controls.dampingFactor = 0.08; controls.minDistance = 8; controls.maxDistance = 90;
   const home = () => { camera.position.set(8, 2.4, 22); controls.target.set(0.8, -0.6, 0); controls.update(); };
   home();
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x7a6a62, 0.72));
-  const d1 = new THREE.DirectionalLight(0xffffff, 0.8); d1.position.set(10, 14, 18); scene.add(d1);
-  const d2 = new THREE.DirectionalLight(0xffe8e0, 0.3); d2.position.set(-12, -6, -10); scene.add(d2);
+  scene.environment = studioEnv(renderer);
+  const TX = tissueTextures();
+  scene.add(new THREE.HemisphereLight(0xfff4ee, 0x3a2622, 0.25));
+  const d1 = new THREE.DirectionalLight(0xfff6ee, 1.9); d1.position.set(9, 16, 20); d1.target.position.set(0.5, 0, 0);
+  d1.castShadow = true; d1.shadow.mapSize.set(2048, 2048); d1.shadow.bias = -0.0004; d1.shadow.normalBias = 0.03; d1.shadow.radius = 4;
+  Object.assign(d1.shadow.camera, { left: -15, right: 15, top: 15, bottom: -15, near: 2, far: 70 });
+  scene.add(d1, d1.target);
+  const d2 = new THREE.DirectionalLight(0xffe0d4, 0.7); d2.position.set(-14, 4, -12); scene.add(d2);   // warm rim from behind
 
   const cut = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
   const floor3 = new THREE.Plane(new THREE.Vector3(0, 1, 0), 5.6); // keep y >= -5.6: show the stomach down to its middle only
-  const std = (o) => { const m = new THREE.MeshStandardMaterial(Object.assign({ roughness: 0.62, metalness: 0.0, side: THREE.DoubleSide, clippingPlanes: [cut] }, o)); m.clippingPlanes = m.clippingPlanes.concat([floor3]); return m; };
+  // physically based tissue: a thin wet clear coat over a rough subsurface; colours are given in sRGB and converted to linear
+  const std = (o) => {
+    const m = new THREE.MeshPhysicalMaterial(Object.assign({ roughness: 0.6, metalness: 0.0, clearcoat: 0.35, clearcoatRoughness: 0.4, envMapIntensity: 0.8, side: THREE.DoubleSide, clippingPlanes: [cut] }, o));
+    m.clippingPlanes = m.clippingPlanes.concat([floor3]); m.clipShadows = true; m.color.convertSRGBToLinear();
+    return m;
+  };
+  const fib = (rep) => { const t = TX.fibre.clone(); t.needsUpdate = true; t.repeat.set(rep[0], rep[1]); return t; };
+  const shadowy = (...ms) => ms.forEach(m => { m.castShadow = true; m.receiveShadow = true; });
 
   // oesophagus: outer muscular wall and inner mucosal/lumen surface, rebuilt every frame from the simulation
-  const tubeO = new THREE.Mesh(ringGeom(NR, NSEG), std({ vertexColors: true }));
-  const tubeI = new THREE.Mesh(ringGeom(NR, NSEG), std({ vertexColors: true, roughness: 0.45 }));
+  const tubeO = new THREE.Mesh(ringGeom(NR, NSEG), std({ vertexColors: true, roughness: 0.55, clearcoat: 0.25, normalMap: fib([3, 1]), normalScale: new THREE.Vector2(0.3, 0.3) }));
+  const tubeI = new THREE.Mesh(ringGeom(NR, NSEG), std({ vertexColors: true, roughness: 0.42, clearcoat: 1, clearcoatRoughness: 0.12, normalMap: TX.mucosa, normalScale: new THREE.Vector2(0.45, 0.45) }));
+  tubeO.material.normalMap.repeat.set(3, 1);
+  tubeI.material.normalMap.repeat.set(2, 6);
+  shadowy(tubeO, tubeI);
   scene.add(tubeO, tubeI);
+  // cut faces of the oesophageal wall: mucosa, submucosa, circular and longitudinal muscle, rebuilt every frame
+  const CAPK = [0, 0.16, 0.16, 0.3, 0.3, 0.78, 0.78, 1];
+  const capG = new THREE.BufferGeometry(), nCap = 2 * NR * CAPK.length;
+  capG.setAttribute('position', new THREE.BufferAttribute(new Float32Array(nCap * 3), 3));
+  capG.setAttribute('color', new THREE.BufferAttribute(new Float32Array(nCap * 3), 3));
+  capG.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(nCap * 2), 2));
+  { const nrm = new Float32Array(nCap * 3); for (let k = 0; k < nCap; k++) nrm[k * 3 + 2] = 1; capG.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+    const idx = [], K = CAPK.length;
+    for (let s = 0; s < 2; s++) for (let i = 0; i < NR - 1; i++) for (let k = 0; k < K - 1; k++) {
+      if (CAPK[k] === CAPK[k + 1]) continue;
+      const a = (s * NR + i) * K + k, b = a + 1, c = a + K, d = c + 1; idx.push(a, b, c, b, d, c);
+    }
+    capG.setIndex(idx); }
+  const caps = new THREE.Mesh(capG, std({ vertexColors: true, side: THREE.FrontSide, roughness: 0.7, clearcoat: 0.5, clearcoatRoughness: 0.3, normalMap: TX.cut, normalScale: new THREE.Vector2(0.5, 0.5) }));
+  caps.receiveShadow = true; scene.add(caps);
+  // the swallowed bolus, refluxate and gas inside the lumen, as a translucent liquid body
+  const fluidMat = new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.06, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.04, transparent: true, opacity: 0.82, depthWrite: false, side: THREE.DoubleSide, normalMap: TX.fluid.clone(), normalScale: new THREE.Vector2(0.35, 0.35), clippingPlanes: [cut, floor3], envMapIntensity: 0.9 });
+  fluidMat.normalMap.needsUpdate = true; fluidMat.normalMap.repeat.set(2, 1);
+  const fluid = new THREE.Mesh(ringGeom(NR, NSEG), fluidMat); fluid.renderOrder = 2; fluid.frustumCulled = false;
+  scene.add(fluid);
   // cardia connector (funnel / hernia sac) between oesophagus and stomach
   const NC = 14;
-  const conn = new THREE.Mesh(ringGeom(NC, NSEG), std({ color: 0xd98a80 }));
+  const conn = new THREE.Mesh(ringGeom(NC, NSEG), std({ color: 0xd98a80, roughness: 0.5, clearcoat: 0.6, normalMap: fib([3, 1]), normalScale: new THREE.Vector2(0.3, 0.3) })); shadowy(conn);
   scene.add(conn);
 
   // stomach + duodenum, and shrunken copies used for the meal and the acid pocket
   const stomach = new THREE.Group(); scene.add(stomach);
   const stomG = loftGeom(STOM_PTS, STOM_R, 0.78, 1, 120, 48);
   // outer serosa and inner mucosa in different colours so the cut edge reads as a hollow organ
-  stomach.add(new THREE.Mesh(stomG, std({ color: 0xe7a39a, side: THREE.FrontSide })));
-  stomach.add(new THREE.Mesh(stomG, std({ color: 0xc8675f, side: THREE.BackSide, roughness: 0.5 })));
+  const sNSEC = 120, sNSEG = 48, sIn = 0.9;
+  const stomO = new THREE.Mesh(stomG, std({ color: 0xe7a39a, side: THREE.FrontSide, roughness: 0.5, clearcoat: 0.5, clearcoatRoughness: 0.25, normalMap: fib([4, 6]), normalScale: new THREE.Vector2(0.25, 0.25) }));
+  stomO.material.normalMap.repeat.set(4, 6);
+  const stomIG = loftGeom(STOM_PTS, STOM_R, 0.78, sIn, sNSEC, sNSEG);
+  const stomI = new THREE.Mesh(stomIG, std({ color: 0xc8675f, side: THREE.BackSide, roughness: 0.38, clearcoat: 1, clearcoatRoughness: 0.1, normalMap: TX.rugae, normalScale: new THREE.Vector2(0.9, 0.9) }));
+  TX.rugae.repeat.set(2, 5);
+  shadowy(stomO, stomI);
+  stomach.add(stomO, stomI);
+  // cut faces of the gastric wall where the section plane passes through it (theta 0 and pi of each loft section)
+  {
+    const pO = stomG.attributes.position.array, pI = stomIG.attributes.position.array, KK = [0, 0.14, 0.14, 0.3, 0.3, 0.9, 0.9, 1];
+    const cc = ['#D8746C', '#D8746C', '#F0D6C6', '#F0D6C6', '#B9524E', '#B9524E', '#E8B0A6', '#E8B0A6'].map(h => h01(h).map(v => Math.pow(v, 2.2)));
+    const pos = [], colr = [], uvs = [], nrm = [], idx = [], K = KK.length;
+    for (const j of [0, sNSEG / 2]) {
+      const base = pos.length / 3;
+      for (let i = 0; i < sNSEC; i++) {
+        const o = (i * (sNSEG + 1) + j) * 3;
+        for (let k = 0; k < K; k++) { const f = KK[k]; pos.push(lerp(pI[o], pO[o], f), lerp(pI[o + 1], pO[o + 1], f), -0.002); colr.push(...cc[k]); uvs.push(f, i / 12); nrm.push(0, 0, 1); }
+      }
+      for (let i = 0; i < sNSEC - 1; i++) for (let k = 0; k < K - 1; k++) { if (KK[k] === KK[k + 1]) continue; const a = base + i * K + k, b = a + 1, c = a + K, d = c + 1; idx.push(a, b, c, b, d, c); }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(colr, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2)); g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3)); g.setIndex(idx);
+    const m = new THREE.Mesh(g, std({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.7, clearcoat: 0.5, clearcoatRoughness: 0.3, normalMap: TX.cut, normalScale: new THREE.Vector2(0.5, 0.5) }));
+    m.material.color.setRGB(1, 1, 1); m.receiveShadow = true; stomach.add(m);
+  }
   const chymeTop = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0), acidTop = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0), acidBot = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
-  const inner = loftGeom(STOM_PTS, STOM_R, 0.78, 0.93, 120, 48);
-  const chyme = new THREE.Mesh(inner, std({ color: 0xd9c3a0, roughness: 0.2, transparent: true, opacity: 0.9, clippingPlanes: [cut, chymeTop] }));
+  const inner = loftGeom(STOM_PTS, STOM_R, 0.78, 0.885, 120, 48);
+  const chyme = new THREE.Mesh(inner, std({ color: 0xd9c3a0, roughness: 0.12, clearcoat: 1, clearcoatRoughness: 0.05, transparent: true, opacity: 0.8, depthWrite: false, clippingPlanes: [cut, chymeTop] }));
   const acidSide = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 4.2);
-  const acid = new THREE.Mesh(inner, std({ color: 0xbccb3f, clippingPlanes: [cut, acidTop, acidBot, acidSide] }));
+  const acid = new THREE.Mesh(inner, std({ color: 0xbccb3f, roughness: 0.08, clearcoat: 1, clearcoatRoughness: 0.05, transparent: true, opacity: 0.85, depthWrite: false, clippingPlanes: [cut, acidTop, acidBot, acidSide] }));
+  chyme.renderOrder = acid.renderOrder = 1;
   stomach.add(chyme, acid);
-  const gas = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), std({ color: 0xeef3f6, roughness: 0.3 }));
+  const gas = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 20), std({ color: 0xeef3f6, roughness: 0.05, clearcoat: 1, transparent: true, opacity: 0.35, depthWrite: false }));
   stomach.add(gas);
   // pylorus muscle ring
-  const pyl = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.17, 12, 32), std({ color: 0xb4605a }));
+  const pyl = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.17, 12, 32), std({ color: 0xb4605a, roughness: 0.5 }));
   pyl.position.set(-2.55, -8.9, 0); pyl.rotation.y = Math.PI / 2; pyl.rotation.x = 0.1; stomach.add(pyl);
 
   // diaphragm: two domes with a hiatus, muscle colour following inspiration
@@ -2394,25 +2519,33 @@ function init3D() {
     if (ex2 > 1) continue;
     didx.push(a, b, c, b, d, c);
   }
+  { const duv = new Float32Array(GX * GZ * 2); for (let o = 0; o < GX * GZ; o++) { const x = dpos[o * 3], z = dpos[o * 3 + 2]; duv[o * 2] = (Math.atan2(z, x) / (Math.PI * 2) + 1) % 1; duv[o * 2 + 1] = Math.hypot(x, z) / 10; } dg.setAttribute('uv', new THREE.BufferAttribute(duv, 2)); }
   dg.setAttribute('position', new THREE.BufferAttribute(dpos, 3)); dg.setIndex(didx); dg.computeVertexNormals();
   const dFront = new THREE.Plane(new THREE.Vector3(0, 0, -1), 1.2); // show the posterior half of the diaphragm so it never hides the junction
-  const dMat = std({ color: 0xc98c86, transparent: true, opacity: 0.88, clippingPlanes: [cut, dFront] });
-  const diaphragm = new THREE.Mesh(dg, dMat); scene.add(diaphragm);
+  const dMat = std({ color: 0xc98c86, roughness: 0.55, clearcoat: 0.4, normalMap: fib([4, 2]), normalScale: new THREE.Vector2(0.3, 0.3), clippingPlanes: [cut, dFront] });
+  dMat.normalMap.repeat.set(2, 2);
+  const diaphragm = new THREE.Mesh(dg, dMat); shadowy(diaphragm); scene.add(diaphragm);
   const fasMat = std({ color: 0xd8c49a, transparent: true, opacity: 0.55, depthWrite: false, roughness: 0.85, clippingPlanes: [cut, dFront] });
   const fasAnn = new THREE.Mesh(ringGeom(10, NSEG), fasMat), fasCol = new THREE.Mesh(ringGeom(5, NSEG), fasMat), fasDesc = new THREE.Mesh(ringGeom(6, NSEG), std({ color: 0xd8c49a, transparent: true, opacity: 0.45, depthWrite: false }));
   scene.add(fasAnn, fasCol, fasDesc);
 
   // crura: ring around the hiatus plus two pillars down to the lumbar spine
-  const crusMat = std({ color: 0xa2443d });
+  const crusMat = std({ color: 0xa2443d, normalMap: fib([4, 3]) });
   let crusRing = null, crusKey = '';
-  const pillarMat = std({ color: 0xa2443d });
+  const pillarMat = std({ color: 0xa2443d, normalMap: fib([4, 3]) });
   const pillars = new THREE.Group(); scene.add(pillars);
   const mkPillar = (pts, r) => new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts.map(p => new THREE.Vector3(...p))), 40, r, 12, false), pillarMat);
   const crura = new THREE.Group(); scene.add(crura);
-  const crusMat2 = std({ color: 0xa2443d, roughness: 0.55 });
+  const crusMat2 = std({ color: 0xa2443d, roughness: 0.5, clearcoat: 0.45, normalMap: fib([3, 4]), normalScale: new THREE.Vector2(0.4, 0.4) });
+  crusMat2.normalMap.repeat.set(2, 5);
   // lumbar spine, faint and posterior
-  const spineMat = new THREE.MeshStandardMaterial({ color: 0xc8bba4, roughness: 0.9, transparent: true, opacity: 0.55, clippingPlanes: [floor3] });
-  for (let y = -1.6; y > -16; y -= 2.1) { const v = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.15, 1.7, 24), spineMat); v.position.set(-1.8, y, -4.4); scene.add(v); }
+  const spineMat = new THREE.MeshPhysicalMaterial({ color: 0xd8ccb4, roughness: 0.75, clearcoat: 0.2, clippingPlanes: [floor3], normalMap: TX.cut });
+  spineMat.color.convertSRGBToLinear();
+  const discMat = new THREE.MeshPhysicalMaterial({ color: 0xa9b8c4, roughness: 0.45, clearcoat: 0.6, clippingPlanes: [floor3] }); discMat.color.convertSRGBToLinear();
+  for (let y = -1.6; y > -16; y -= 2.1) {
+    const v = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 1.18, 1.62, 32), spineMat); v.position.set(-1.8, y, -4.4); v.receiveShadow = v.castShadow = true; scene.add(v);
+    const dsc = new THREE.Mesh(new THREE.CylinderGeometry(1.08, 1.08, 0.42, 32), discMat); dsc.position.set(-1.8, y - 1.05, -4.4); dsc.receiveShadow = true; scene.add(dsc);
+  }
   // phrenoesophageal ligament: a cone of elastic strands from the diaphragm to the oesophagus
   const ligG = new THREE.BufferGeometry(); ligG.setAttribute('position', new THREE.BufferAttribute(new Float32Array(16 * 2 * 3), 3));
   const ligMat = new THREE.LineBasicMaterial({ color: 0xb9b2a2, clippingPlanes: [cut] });
@@ -2421,19 +2554,20 @@ function init3D() {
   const ligSheet = new THREE.Mesh(ringGeom(7, NSEG), ligSheetMat); scene.add(ligSheet);
   // LES fibre groups drawn as strands on the sphincter surface
   const fibGroup = new THREE.Group(); scene.add(fibGroup);
-  const fibMat = { intr: std({ color: 0xc7a6e0, roughness: 0.4 }), clasp: std({ color: 0xe0c7f2, roughness: 0.4 }), sling: std({ color: 0x9a5cc4, roughness: 0.4 }) };
+  const fibMat = { intr: std({ color: 0xc7a6e0, roughness: 0.4, clearcoat: 0.8 }), clasp: std({ color: 0xe0c7f2, roughness: 0.4, clearcoat: 0.8 }), sling: std({ color: 0x9a5cc4, roughness: 0.4, clearcoat: 0.8 }) };
   // swallowed bolus in the stomach
-  const pool = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), std({ color: 0x4c8fd0, roughness: 0.3 }));
+  const liq = (c, op) => std({ color: c, roughness: 0.06, clearcoat: 1, clearcoatRoughness: 0.04, transparent: true, opacity: op, depthWrite: false, envMapIntensity: 1.4 });
+  const pool = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 20), liq(0x4c8fd0, 0.75)); pool.renderOrder = 2;
   scene.add(pool);
-  const streamMat = std({ color: 0x4c8fd0, roughness: 0.3 });
-  const feedMat = std({ color: 0xbccb3f, roughness: 0.15, transparent: true, opacity: 0.92 });
+  const streamMat = liq(0x4c8fd0, 0.72);
+  const feedMat = liq(0xbccb3f, 0.78);
   let stream = null;
 
   const labels = {};
   for (const [k, txt] of [['les', 'LES'], ['crus', 'Right crus (C3)'], ['clasp', 'Clasp fibres'], ['sling', 'Sling fibres'], ['intr', 'Intrinsic LES'], ['lig', 'Phrenoesophageal lig.: ascending leaf'], ['fascia', 'Subdiaphragmatic fascia (origin)'], ['desc', 'Descending leaf'], ['fundus', 'Fundus'], ['diaph', 'Diaphragm'], ['body', 'Oesophagus']]) {
     const e = document.createElement('span'); e.textContent = txt; document.getElementById('lab3d').appendChild(e); labels[k] = e;
   }
-  return { renderer, scene, camera, controls, home, cut, tubeO, tubeI, conn, stomach, chyme, acid, chymeTop, acidTop, acidBot, gas, dpos, dbase, dwt, dg, dMat, diaphragm, crusMat, getRing: () => crusRing, setRing: (m, k) => { crusRing = m; crusKey = k; }, ringKey: () => crusKey, crura, crusMat2, domeH, fasAnn, fasCol, fasDesc, fasMat, lig, ligMat, ligSheet, ligSheetMat, fibGroup, fibMat, pool, streamMat, feedMat, feed: null, getStream: () => stream, setStream: m => { stream = m; }, labels };
+  return { renderer, scene, camera, controls, home, cut, tubeO, tubeI, caps, CAPK, fluid, conn, stomach, chyme, acid, chymeTop, acidTop, acidBot, gas, dpos, dbase, dwt, dg, dMat, diaphragm, crusMat, getRing: () => crusRing, setRing: (m, k) => { crusRing = m; crusKey = k; }, ringKey: () => crusKey, crura, crusMat2, domeH, fasAnn, fasCol, fasDesc, fasMat, lig, ligMat, ligSheet, ligSheetMat, fibGroup, fibMat, pool, streamMat, feedMat, feed: null, getStream: () => stream, setStream: m => { stream = m; }, labels };
 }
 
 function size3D() {
@@ -2449,28 +2583,54 @@ const liftOf = S => clamp((S.lesBot - (-2 + S.hz)) / 2.5, 0, 1);
 function draw3D(S) {
   const R = T3, hz = S.hz;
   const prof = profile(S), L = prof.length;
-  const posO = R.tubeO.geometry.attributes.position.array, colO = R.tubeO.geometry.attributes.color.array;
-  const posI = R.tubeI.geometry.attributes.position.array, colI = R.tubeI.geometry.attributes.color.array;
+  const posO = R.tubeO.geometry.attributes.position.array, colO = R.tubeO.geometry.attributes.color.array, uvO = R.tubeO.geometry.attributes.uv.array;
+  const posI = R.tubeI.geometry.attributes.position.array, colI = R.tubeI.geometry.attributes.color.array, uvI = R.tubeI.geometry.attributes.uv.array;
+  const posF = R.fluid.geometry.attributes.position.array, colF = R.fluid.geometry.attributes.color.array, uvF = R.fluid.geometry.attributes.uv.array;
+  const capP = R.caps.geometry.attributes.position.array, capC = R.caps.geometry.attributes.color.array, capU = R.caps.geometry.attributes.uv.array, K = R.CAPK.length;
+  const L22 = c => [c[0] ** 2.2, c[1] ** 2.2, c[2] ** 2.2];
+  const mucC = L22(mix01(COL.mucosa, COL.residue, S.residue * 0.75)), subC = L22(h01('#F2DCCB')), mucCut = L22(h01('#E3A29A'));
+  const bolusC = L22(h01(S.solid ? '#B98A4C' : '#2C73C2')), acidC = L22(h01('#B7C93A')), gasC = L22(h01('#F4F8FA'));
+  const zcF = S.lesBot, joinR = S.h > 0.3 || S.drops.some(d => d.streaming);
+  const NF = 7;   // number of longitudinal mucosal folds when the lumen is collapsed
   for (let i = 0; i < NR; i++) {
     const p = prof[Math.round(i * (L - 1) / (NR - 1))];
-    const wc = p.bump > 0.02 ? mix01(COL.lesRelax, COL.lesOn, clamp(p.lp / 32, 0, 1)) : mix01(COL.musRelax, COL.musOn, clamp(p.act, 0, 1));
-    let ic;
-    if (p.content === 'liquid') ic = h01(COL.liquid);
-    else if (p.content === 'solid') ic = h01(COL.solid);
-    else if (p.content === 'acid') ic = h01(COL.acid);
-    else if (p.content === 'gas') ic = h01(COL.gas);
-    else ic = mix01(COL.mucosa, COL.residue, S.residue * 0.75);
-    const ri = Math.max(p.r, 0.04);
+    const wc = L22(p.bump > 0.02 ? mix01(COL.lesRelax, COL.lesOn, clamp(p.lp / 32, 0, 1)) : mix01(COL.musRelax, COL.musOn, clamp(p.act, 0, 1)));
+    const lmC = [wc[0] * 0.8, wc[1] * 0.72, wc[2] * 0.75];
+    // mucosal folds: deep and stellate when the lumen is closed, smoothed out as it distends
+    const fA = 0.2 * clamp(1 - p.r / 0.85, 0, 1), r0 = Math.max(p.r, 0.035);
+    const riAt = th => r0 + fA * (0.5 + 0.5 * Math.cos(NF * th + 0.6 * Math.sin(0.35 * p.a)));
+    // liquid / gas body inside the lumen
+    const gas = p.gasF > p.fill;
+    let fr = gas ? p.r * 0.9 * clamp(p.gasF * 1.3, 0, 1) : Math.min(p.rf, r0 * 0.97);
+    if (joinR && !gas && p.z < zcF + 0.6) fr *= Math.sqrt(clamp((p.z - zcF) / 0.6, 0.15, 1));
+    if (fr < 0.03) fr = 0;
+    const fc = gas ? gasC : bolusC.map((v, k) => v + (acidC[k] - v) * clamp(p.cg, 0, 1));
+    const vMat = p.a * 0.18, vFlow = (p.z - (p.disp || 0)) * 0.22;
     for (let j = 0; j <= NSEG; j++) {
-      const th = j / NSEG * Math.PI * 2, c = Math.cos(th), sn = Math.sin(th), o = (i * (NSEG + 1) + j) * 3;
-      const ro = p.r + lerp(p.w, p.wR, (1 + c) / 2);
+      const th = j / NSEG * Math.PI * 2, c = Math.cos(th), sn = Math.sin(th), o = (i * (NSEG + 1) + j) * 3, ou = (i * (NSEG + 1) + j) * 2;
+      const ro = p.r + lerp(p.w, p.wR, (1 + c) / 2), ri = Math.min(riAt(th), ro - 0.05);
       posO[o] = p.xc + ro * c; posO[o + 1] = p.z; posO[o + 2] = ro * sn;
       posI[o] = p.xc + ri * c; posI[o + 1] = p.z; posI[o + 2] = ri * sn;
+      posF[o] = p.xc + fr * c; posF[o + 1] = p.z; posF[o + 2] = fr * sn;
       colO[o] = wc[0]; colO[o + 1] = wc[1]; colO[o + 2] = wc[2];
-      colI[o] = ic[0]; colI[o + 1] = ic[1]; colI[o + 2] = ic[2];
+      colI[o] = mucC[0]; colI[o + 1] = mucC[1]; colI[o + 2] = mucC[2];
+      colF[o] = fc[0]; colF[o + 1] = fc[1]; colF[o + 2] = fc[2];
+      uvO[ou + 1] = vMat; uvI[ou + 1] = vMat; uvF[ou + 1] = vFlow;
+    }
+    // section faces at theta = 0 (right wall) and theta = pi (left wall)
+    for (let sd = 0; sd < 2; sd++) {
+      const th = sd * Math.PI, c = Math.cos(th), ro = p.r + (sd ? p.w : p.wR), ri = Math.min(riAt(th), ro - 0.05);
+      for (let k = 0; k < K; k++) {
+        const f = R.CAPK[k], rr = lerp(ri, ro, f), o = ((sd * NR + i) * K + k) * 3, ou = ((sd * NR + i) * K + k) * 2;
+        capP[o] = p.xc + rr * c; capP[o + 1] = p.z; capP[o + 2] = -0.002;
+        const cc = k < 2 ? mucCut : k < 4 ? subC : k < 6 ? wc : lmC;
+        capC[o] = cc[0]; capC[o + 1] = cc[1]; capC[o + 2] = cc[2];
+        capU[ou] = f * 0.6; capU[ou + 1] = vMat * 3;
+      }
     }
   }
-  for (const m of [R.tubeO, R.tubeI]) { m.geometry.attributes.position.needsUpdate = true; m.geometry.attributes.color.needsUpdate = true; m.geometry.computeVertexNormals(); m.geometry.computeBoundingSphere(); }
+  for (const m of [R.tubeO, R.tubeI, R.fluid]) { const g = m.geometry; g.attributes.position.needsUpdate = true; g.attributes.color.needsUpdate = true; g.attributes.uv.needsUpdate = true; g.computeVertexNormals(); g.computeBoundingSphere(); }
+  { const g = R.caps.geometry; g.attributes.position.needsUpdate = true; g.attributes.color.needsUpdate = true; g.attributes.uv.needsUpdate = true; g.computeBoundingSphere(); }
 
   // cardia connector: oesophagus end -> stomach entry; becomes a funnel when lifted and a sac in hiatus hernia
   const last = prof[L - 1], zc = S.lesBot, xC = last.xc;
@@ -2494,7 +2654,7 @@ function draw3D(S) {
   R.stomach.position.y = hz;
   const level = -4.4;
   const meal = true;
-  R.chyme.visible = true; R.chyme.material.color.setHex(0xa8b83e); R.acid.visible = S.acid && !(S.sacAcid && S.lesBot > hz + 0.2 && S.s > 0.8);
+  R.chyme.visible = true; R.chyme.material.color.setHex(0xa8b83e).convertSRGBToLinear(); R.acid.visible = S.acid && !(S.sacAcid && S.lesBot > hz + 0.2 && S.s > 0.8);
   R.chymeTop.constant = level + hz; R.acidTop.constant = level + 0.8 + hz; R.acidBot.constant = -(level + hz);
   R.gas.visible = S.gas > 0.03;
   if (R.gas.visible) { const g = Math.sqrt(S.gas); R.gas.position.set(3.25, -0.1, 0); R.gas.scale.set(1.4 * g, 0.65 * g, 1.1 * g); }
@@ -2503,7 +2663,7 @@ function draw3D(S) {
   const dp = R.dpos;
   for (let o = 0; o < R.dbase.length; o++) dp[o * 3 + 1] = R.dbase[o] - 0.6 * S.insp * R.dwt[o];
   R.dg.attributes.position.needsUpdate = true; R.dg.computeVertexNormals();
-  R.dMat.color.setRGB(...mix01(COL.costalRelax, COL.costalOn, S.insp));
+  R.dMat.color.setRGB(...mix01(COL.costalRelax, COL.costalOn, S.insp)).convertSRGBToLinear();
 
   // crural ring sized to whatever passes through the hiatus
   const prAt = z => { let b = prof[0], bd = 1e9; for (const q of prof) { const d = Math.abs(q.z - z); if (d < bd) { bd = d; b = q; } } return b; };
@@ -2527,7 +2687,8 @@ function draw3D(S) {
     R.crura.add(new THREE.Mesh(varTubeGeom(bundleA, 60, 16, taper(0.36, rb)), R.crusMat2));
     R.crura.add(new THREE.Mesh(varTubeGeom(bundleB, 60, 16, taper(0.34, rb)), R.crusMat2));
     R.crura.add(new THREE.Mesh(varTubeGeom(pillarL, 36, 14, u => lerp(0.4, 0.22, u) * (1 - 0.7 * Math.pow(Math.max(0, u - 0.8) / 0.2, 1.5))), R.crusMat2));
-    R.crusMat2.color.setRGB(...mix01(COL.crusRelax, COL.crusOn, crusAct));
+    R.crusMat2.color.setRGB(...mix01(COL.crusRelax, COL.crusOn, crusAct)).convertSRGBToLinear();
+    for (const m of R.crura.children) m.castShadow = m.receiveShadow = true;
     R.crusE = e;
   }
 
@@ -2541,7 +2702,7 @@ function draw3D(S) {
   }
   R.lig.geometry.attributes.position.needsUpdate = true;
   const st = clamp((S.E + S.s * 0.7) / 3.5, 0, 1);
-  R.ligMat.color.setRGB(...mix01(COL.lig, COL.ligHot, st));
+  R.ligMat.color.setRGB(...mix01(COL.lig, COL.ligHot, st)).convertSRGBToLinear();
   // membrane: a sagging cone from the underside of the diaphragm around the hiatus up to its oesophageal insertion
   {
     const sp = R.ligSheet.geometry.attributes.position.array, ra = R.crusE + 0.5;
@@ -2553,7 +2714,7 @@ function draw3D(S) {
       }
     }
     R.ligSheet.geometry.attributes.position.needsUpdate = true; R.ligSheet.geometry.computeVertexNormals(); R.ligSheet.geometry.computeBoundingSphere();
-    R.ligSheetMat.color.setRGB(...mix01('#D8C49A', '#E0952F', st));
+    R.ligSheetMat.color.setRGB(...mix01('#D8C49A', '#E0952F', st)).convertSRGBToLinear();
     // subdiaphragmatic fascia lining the underside of the diaphragm around the hiatus
     const dY = (x, z) => R.domeH(x, z) - 0.6 * S.insp * (1 - 0.5 * Math.exp(-(x * x + z * z) / 4)) - 0.42;
     const r0 = 1.75, setRing = (arr, i, f) => { for (let j = 0; j <= NSEG; j++) { const th = j / NSEG * Math.PI * 2, o = (i * (NSEG + 1) + j) * 3, p = f(Math.cos(th), Math.sin(th)); arr[o] = p[0]; arr[o + 1] = p[1]; arr[o + 2] = p[2]; } };
@@ -2566,7 +2727,7 @@ function draw3D(S) {
     const pd = R.fasDesc.geometry.attributes.position.array, rc = ro0 + 0.06;
     for (let i = 0; i < 6; i++) { const u = i / 5; setRing(pd, i, (c, sn) => { const rr = lerp(ra, rc, u * (2 - u)); return [lerp(0, xC, u) + rr * c, lerp(hz - 0.9, zc - 0.25, u), rr * sn * 0.9]; }); }
     for (const m of [R.fasAnn, R.fasCol, R.fasDesc]) { m.geometry.attributes.position.needsUpdate = true; m.geometry.computeVertexNormals(); m.geometry.computeBoundingSphere(); }
-    R.fasMat.color.setRGB(...mix01('#D8C49A', '#E0952F', st * 0.5));
+    R.fasMat.color.setRGB(...mix01('#D8C49A', '#E0952F', st * 0.5)).convertSRGBToLinear();
   }
   // LES fibres: intrinsic circular (upper), clasp semicircles on the lesser-curve side, sling loops over the cardiac notch
   {
@@ -2575,7 +2736,7 @@ function draw3D(S) {
     const outerAt3 = (q, th) => q.r + lerp(q.w, q.wR, (1 + Math.cos(th)) / 2) + 0.05;
     const strand = (pts, mat, closed) => {
       const g = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts, closed), closed ? 40 : 30, 0.08, 6, closed);
-      R.fibGroup.add(new THREE.Mesh(g, mat));
+      const fm = new THREE.Mesh(g, mat); fm.castShadow = true; R.fibGroup.add(fm);
     };
     for (const a of [0.25, 0.65, 1.05]) {          // intrinsic LES: full circles
       const z = a + S.s + Et, q = prAt(z), pts = [];
@@ -2601,9 +2762,9 @@ function draw3D(S) {
       }
     }
     const lc = mix01('#E4CFF2', '#7B3A98', tone);
-    R.fibMat.intr.color.setRGB(...mix01('#D9C0EC', '#6A2A7E', tone));
-    R.fibMat.clasp.color.setRGB(...lc);
-    R.fibMat.sling.color.setRGB(...mix01('#CFAFE6', '#5E2273', tone));
+    R.fibMat.intr.color.setRGB(...mix01('#D9C0EC', '#6A2A7E', tone)).convertSRGBToLinear();
+    R.fibMat.clasp.color.setRGB(...lc).convertSRGBToLinear();
+    R.fibMat.sling.color.setRGB(...mix01('#CFAFE6', '#5E2273', tone)).convertSRGBToLinear();
   }
 
   // bolus delivered to the stomach
@@ -2615,7 +2776,7 @@ function draw3D(S) {
     const curve = new THREE.CatmullRomCurve3([new THREE.Vector3(1.0, base, 0.1), new THREE.Vector3(lerp(1.0, xC, 0.6), lerp(base, zc, 0.6), 0.05), new THREE.Vector3(xC, zc + 0.15, 0)]);
     const rT = Math.max(0.22, last.r * 0.95);
     const g3 = varTubeGeom([[1.0, base - 0.2, 0.1], [lerp(1.0, xC, 0.6), lerp(base, zc, 0.6), 0.05], [xC, zc + 0.15, 0]], 24, 14, u => lerp(1.0, rT, Math.sqrt(u)) * (1 + 0.07 * Math.sin(12 * u - 7 * S.t)));
-    R.feedMat.color.setHex(S.h > 0.3 ? 0xbccb3f : 0xeef3f6);
+    R.feedMat.color.setHex(S.h > 0.3 ? 0xbccb3f : 0xeef3f6).convertSRGBToLinear();
     R.feed = new THREE.Mesh(g3, R.feedMat);
     R.scene.add(R.feed);
   }
@@ -2626,11 +2787,11 @@ function draw3D(S) {
     R.pool.visible = fade > 0.02;
     R.pool.position.set(px, pz, 0.2);
     R.pool.scale.set(1.2 * sz * (1 + d.age * 0.15), 0.45 * sz, 0.9 * sz * (1 + d.age * 0.15));
-    R.pool.material.color.setRGB(...h01(d.kind === 'solid' ? COL.solid : COL.liquid));
+    R.pool.material.color.setRGB(...h01(d.kind === 'solid' ? COL.solid : COL.liquid)).convertSRGBToLinear();
     if (d.streaming) {
       const curve = new THREE.CatmullRomCurve3([new THREE.Vector3(xC, zc + 0.2, 0), new THREE.Vector3(1.4, (zc + pz) / 2, 0.1), new THREE.Vector3(px, pz, 0.2)]);
       const m = new THREE.Mesh(new THREE.TubeGeometry(curve, 24, Math.max(0.2, last.r * 0.9), 10, false), R.streamMat);
-      R.streamMat.color.setRGB(...h01(d.kind === 'solid' ? COL.solid : COL.liquid));
+      R.streamMat.color.setRGB(...h01(d.kind === 'solid' ? COL.solid : COL.liquid)).convertSRGBToLinear();
       R.scene.add(m); R.setStream(m);
     }
   } else R.pool.visible = false;
@@ -2680,7 +2841,7 @@ function draw3D(S) {
 
 function setView(three) {
   if (three && !T3) {
-    T3 = init3D();
+    T3 = init3D(); window.__T3 = T3;
     if (!T3) { document.getElementById('note3d').hidden = false; document.getElementById('note3d').textContent = '3D needs the three.js library, which could not be loaded here.'; return; }
   }
   view3d = three;
