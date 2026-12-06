@@ -268,9 +268,9 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const lerp = (a, b, t) => a + (b - a) * t;
 
 // ---------- Scenarios ----------
-const BASE = { les: 22, crus: 15, hernia: 0, vigour: 1, bolus: 'supine', relax: 1, spd: 1, amp: 1, durK: 1, pressurize: false, dilate: 0, stasis: 0, flapK: 1, tlBlock: 0 };
+const BASE = { les: 22, crus: 15, crusSw: 0.85, hernia: 0, vigour: 1, bolus: 'supine', relax: 1, spd: 1, amp: 1, durK: 1, pressurize: false, dilate: 0, stasis: 0, flapK: 1, tlBlock: 0 };
 // disease presets: applied on top of whichever scenario is running
-const REPORT_DEFAULT = { basal: 25, irp: 10, dci: 1800, dl: 6.5, sep: 0, crus: 15, press: false };
+const REPORT_DEFAULT = { basal: 25, irp: 8, dci: 1800, dl: 6.5, sep: 0, crus: 15, press: false };
 const COND = {
   normal: { name: 'Normal', r: {}, x: {}, note: 'Normal peristalsis and EGJ function.' },
   hypo: { name: 'Hypotensive LES', r: { basal: 6, irp: 4 }, x: {}, note: 'Basal LES pressure below 10 mmHg. While the LES stays in the abdomen, abdominal pressure squeezes it as hard as it squeezes the stomach, so it can still hold at rest and under strain; it fails in a TLESR, or once a hernia lifts it into the chest (see the hypotensive LES with small hernia scenario).' },
@@ -368,6 +368,8 @@ const FLOW = { muLiquid: 20, muSolid: 150, nsub: 2 };   // effective viscosities
 // tube law: transmural elastic pressure e(A) = e0 + k·A (mmHg, A in cm²); gastric wall is more compliant at rest
 // beyond A_sat the wall stiffens (collagen recruitment), as all soft tissue does: e += k2·(A − A_sat)²
 const TUBE = { body: { e0: -2, k: 5.7, tone: 2, sat: 2.5, k2: 8 }, gastric: { e0: -1, k: 3.5, tone: 0, sat: 2.2, k2: 8 } };
+// wall viscosity (mmHg·s/cm²): with k ≈ 5.7 the body distends and recoils with a time constant of about 0.25 s
+const WALL_ETA = { body: 1.5, gastric: 1.0 };
 const SIGMA = { gastric: 0.0024, liquid: 0.0019, solid: 0.0008 };   // impedance: conductance per cm² of fluid column (1/Ω), in parallel with the mucosa
 
 function simulate(sc, P) {
@@ -394,7 +396,7 @@ function simulate(sc, P) {
   // ---- flow state on the HRM grid (k = 0 at the top) ----
   const kTop = Math.ceil((ZS_TOP - ZD_TOP) / DZ - 1e-9);
   const A = new Float64Array(NZ).fill(A_MIN), C = new Float64Array(NZ);   // area (cm²) and gastric-content fraction
-  const pc = new Float64Array(NZ), ps = new Float64Array(NZ), aS = new Float64Array(NZ), k2 = new Float64Array(NZ), act = new Float64Array(NZ), ext = new Float64Array(NZ), gw = new Float64Array(NZ);
+  const pc = new Float64Array(NZ), ps = new Float64Array(NZ), aS = new Float64Array(NZ), k2 = new Float64Array(NZ), etaW = new Float64Array(NZ), act = new Float64Array(NZ), ext = new Float64Array(NZ), gw = new Float64Array(NZ);
   const lo = new Float64Array(NZ), di = new Float64Array(NZ), up = new Float64Array(NZ), rh = new Float64Array(NZ), gF = new Float64Array(NZ + 1), bF = new Float64Array(NZ + 1);
   const An = new Float64Array(NZ), src = new Float64Array(NZ), src2 = new Float64Array(NZ), Qf = new Float64Array(NZ + 1), Mbuf = new Float64Array(NZ);
   let nFail = 0;
@@ -449,7 +451,7 @@ function simulate(sc, P) {
 
     if (holdUntil && t >= holdUntil) { holdUntil = 0; if (!waves.some(q => q.type === 'primary')) hold = false; }
     tlF += ((tl.active ? P.tlBlock : 1) - tlF) * Math.min(1, DT / 0.25);
-    crusF += ((tl.active ? 0 : (hold ? 0.85 : 1)) - crusF) * Math.min(1, DT / 0.2);
+    crusF += ((tl.active ? 0 : (hold ? (P.crusSw ?? 0.85) : 1)) - crusF) * Math.min(1, DT / 0.2);
     const target = tl.active ? 3.0 * (1 - P.tlBlock) : (hold ? 2.2 : 0);
     E += (target - E) * Math.min(1, DT / 0.7);
     const lesBot = -2 + s + E + hz, lesTop = 1.5 + s + E + hz;
@@ -518,8 +520,12 @@ function simulate(sc, P) {
     const lesF = (hold ? holdF : afterF) * tlF;
     const lesP = closeFront > -50 ? Math.max(P.les * lesF, P.les * 1.4 * (0.6 + 0.4 * ease(Math.min(1, a / 0.35)))) : P.les * lesF;
     const overlap = clamp(1 - s / 2.5, 0, 1);
-    const crusRaw = (P.crus * insp + 0.6 * sv * (P.crus / 15)) * crusF;
-    const crusTot = (crusRaw + 0.4 * P.crus * crusF) * overlap * overlap;   // a widened hiatus pinches a compliant sac without occluding it
+    // distension of the distal oesophagus reflexly inhibits the crural diaphragm (lets the ampulla empty)
+    let aDist = 0;
+    for (let k = kTop; k < NZ; k++) { const z = zOf(k); if (z > lesTop && z < lesTop + 4) aDist = Math.max(aDist, A[k]); }
+    const crusFe = crusF * (1 - clamp((aDist - 0.3) / 1.0, 0, 0.5));
+    const crusRaw = (P.crus * insp + 0.6 * sv * (P.crus / 15)) * crusFe;
+    const crusTot = (crusRaw + 0.4 * P.crus * crusFe) * overlap * overlap;   // a widened hiatus pinches a compliant sac without occluding it
     const kabd = Math.min(1, clamp((hz - lesBot) / 3.5, 0, 1) / 0.5714);
     const geomA = clamp(1 - (s + E) / 2, 0, 1);
     const flap = geomA * (0.3 + 0.7 * Math.min(1, lesF));
@@ -552,7 +558,10 @@ function simulate(sc, P) {
       let p = 0;
       if (z > Z_UOS - 0.2 && tau < 3) p += 170 * clamp((z - Z_UOS + 0.2) / 0.6, 0, 1) * pulseFast(tau - (0.12 + (ZS_TOP - z) / 14));   // pharyngeal stripping, down into the UOS
       p += Puos * Math.exp(-(((z - Z_UOS) / 0.6) ** 2));
-      p += lesP * Math.exp(-(((z - lesC) / 0.85) ** 2));
+      // the after-contraction sweeps down through the LES behind the bolus (relaxed below the closing front)
+      let lesHere = lesP;
+      if (closeFront > -50) { const lb = P.les * relaxFloor * tlF; lesHere = lb + (lesP - lb) * sig((z - closeFront) / 0.25); }
+      p += lesHere * Math.exp(-(((z - lesC) / 0.85) ** 2));
       p += crusTot * Math.exp(-(((z - hz) / 0.6) ** 2));
       p += flapP * Math.exp(-(((z - (lesBot + 0.3)) / 0.5) ** 2));
       const lesW = Math.exp(-(((z - lesC) / 1.6) ** 2));
@@ -566,6 +575,7 @@ function simulate(sc, P) {
       const kk = lerp(tb.k * (z > lesTop ? dilK : 1), tg.k, g) * stiff;
       pc[k] = ext[k] + act[k] + lerp(tb.e0, tg.e0, g);   // p = pc + ps·A (+ stiffening term)
       ps[k] = kk; aS[k] = lerp(tb.sat * (1 + 1.5 * (P.dilate || 0)), tg.sat, g); k2[k] = lerp(tb.k2, tg.k2, g) * stiff;
+      etaW[k] = lerp(WALL_ETA.body, WALL_ETA.gastric, g);
     }
 
     const pAt = (j, a) => { const x = a - aS[j]; return pc[j] + ps[j] * a + (x > 0 ? k2[j] * x * x : 0); };
@@ -633,10 +643,13 @@ function simulate(sc, P) {
     const gh = upright ? RHO_G * DZ : 0, kap = MMHG / (8 * Math.PI * mu * DZ), A_ST = 1.4;
     let inflowStep = 0, toStomachBolus = 0, toStomachGastric = 0;
     const blockIn = venting || pool <= 0.2;
-    const pr = j => { const x = A[j] - aS[j]; return pc[j] + ps[j] * A[j] + (x > 0 ? k2[j] * x * x : 0); };
-    const dpr = j => { const x = A[j] - aS[j]; return ps[j] + (x > 0 ? 2 * k2[j] * x : 0); };
+    // viscoelastic wall: distending or recoiling at rate dA/dt costs η·dA/dt of extra pressure (Kelvin–Voigt)
+    let etaDt = 0;
+    const pr = j => { const x = A[j] - aS[j]; return pc[j] + ps[j] * A[j] + (x > 0 ? k2[j] * x * x : 0) + etaW[j] * etaDt * (A[j] - An[j]); };
+    const dpr = j => { const x = A[j] - aS[j]; return ps[j] + (x > 0 ? 2 * k2[j] * x : 0) + etaW[j] * etaDt; };
     const step = (dt) => {
       for (let k = kTop; k <= kBot; k++) An[k] = A[k];
+      etaDt = 1 / dt;
       const cdz = dt / DZ;
       // residual R_k = A_k − A_k^n − dt·src − (dt/Δz)(Q_in − Q_out); with jac = true also the tridiagonal Jacobian in u = ln A
       let l2 = 0;
@@ -838,7 +851,11 @@ function fitModel(R, x) {
   const P = Object.assign({}, BASE, x, { hernia: R.sep, crus: R.crus, pressurize: !!R.press });
   P.vigour = R.dci < 100 ? 0 : R.dci < 450 ? 0.45 : 1;
   P.les = Math.max(0, R.basal - 20); P.amp = Math.max(0.2, Math.pow(Math.max(R.dci, 100) / 1400, 0.65)); P.spd = 1;
-  let floor = clamp((R.irp - 6) / Math.max(P.les, 6), 0.08, 1), m, aLo = 0, aHi = 0;
+  // an IRP in the normal range (≤ 15) comes from residual crural squeeze at the hiatus and, beyond that, from incomplete
+  // LES relaxation (up to 70% of tone left); only an abnormal IRP comes from impaired LES relaxation (EGJOO, achalasia)
+  const lesIRP = R.irp > 15, ov2 = clamp(1 - R.sep / 2.5, 0, 1) ** 2;
+  P.crusSw = 0.85;
+  let floor = lesIRP ? clamp((R.irp - 6) / Math.max(P.les, 6), 0.08, 1) : 0.08, m, aLo = 0, aHi = 0;
   const NIT = 7;
   for (let it = 0; it < NIT; it++) {
     P.relax = (1 - floor) / 0.92;
@@ -853,7 +870,8 @@ function fitModel(R, x) {
       P.amp = clamp(P.amp, 0.15, 6);
     }
     if (P.vigour > 0 && isFinite(m.dl) && isFinite(R.dl) && R.dl > 2.2) P.spd = clamp(P.spd * (m.dl - 1.9) / (R.dl - 1.9), 0.4, 6);
-    floor = clamp(floor + 1.4 * (R.irp - m.irp) / Math.max(P.les, 6), 0.08, 1);
+    if (!lesIRP && (P.crusSw < 2.2 || R.irp < m.irp) && (P.crusSw > 0.3 || R.irp > m.irp) && floor <= 0.0801) P.crusSw = clamp(P.crusSw + 0.9 * (R.irp - m.irp) / Math.max(1.5, 0.4 * P.crus * ov2), 0.3, 2.2);
+    else floor = clamp(floor + 1.4 * (R.irp - m.irp) / Math.max(P.les, 6), 0.08, lesIRP ? 1 : 0.7);
   }
   P.relax = (1 - floor) / 0.92;
   return { P, m };
@@ -883,7 +901,7 @@ const mix = (a, b, t) => { const A = hex(a), B = hex(b); return `rgb(${Math.roun
 const rgbOf = c => c[0] === '#' ? hex(c) : c.match(/[\d.]+/g).slice(0, 3).map(Number);
 const mixHex = (a, b, t) => { const A = rgbOf(a), B = rgbOf(b); return `rgb(${Math.round(lerp(A[0], B[0], t))},${Math.round(lerp(A[1], B[1], t))},${Math.round(lerp(A[2], B[2], t))})`; };
 const COL = {
-  musRelax: '#E6B1A8', musOn: '#A2303B', lesRelax: '#DCC3E4', lesOn: '#6A2A7E', crusRelax: '#D9A79D', crusOn: '#7A2222',
+  musRelax: '#D9978C', musOn: '#9E2C37', lesRelax: '#DCC3E4', lesOn: '#6A2A7E', crusRelax: '#D9A79D', crusOn: '#7A2222',
   costalRelax: '#CF9C93', costalOn: '#93353A', mucosa: '#F3CEC8', gastricMuc: '#EAA9A0', stomachWall: '#D4877E',
   residue: '#DCD47A', liquid: '#4C8FD0', solid: '#C79F66', acid: '#BCCB3F', gas: '#EEF3F6', chyme: '#D9C3A0', lig: '#B9B2A2', ligHot: '#E0952F'
 };
@@ -1607,7 +1625,8 @@ function drawAnat(S) {
   gastroPath(ctx, g, false);
   const rg = ctx.createRadialGradient(X(3), Y(-5 + m), 10, X(3), Y(-5 + m), 9 * PX);
   rg.addColorStop(0, '#F2C0B7'); rg.addColorStop(1, '#E29C92');
-  ctx.fillStyle = rg; ctx.fill();
+  ctx.save(); ctx.shadowColor = 'rgba(80,35,35,0.3)'; ctx.shadowBlur = 16; ctx.shadowOffsetX = 4; ctx.shadowOffsetY = 6;
+  ctx.fillStyle = rg; ctx.fill(); ctx.restore();
   ctx.save(); gastroPath(ctx, g, false); ctx.clip();
   {
     // gastric contents as a liquid: sloshing surface, deeper colour with depth, a light surface sheen
@@ -1681,13 +1700,19 @@ function drawAnat(S) {
     }
     ctx.globalAlpha = 1;
   }
-  // rugae and duodenal folds
-  ctx.strokeStyle = 'rgba(176,80,74,0.2)'; ctx.lineWidth = 2; ctx.lineCap = 'round';
-  for (let j = 0; j < 6; j++) {
-    ctx.beginPath(); ctx.moveTo(...PT(1.2 + j * 0.85, -1.2 - j * 0.3 + m));
-    ctx.bezierCurveTo(...PT(1.6 + j * 0.9, -4.0 + m), ...PT(0.4 + j * 0.8, -6.5 + m), ...PT(0.6 + j * 0.55, -9.4 + j * 0.15 + m));
-    ctx.stroke();
+  // rugae as shaded folds (a lit crest beside a shadowed trough), and a wet sheen on the mucosa from the upper left
+  ctx.lineCap = 'round';
+  for (const [dx, dy, col, lw] of [[0.06, -0.04, 'rgba(150,60,56,0.24)', 2.6], [-0.05, 0.03, 'rgba(255,236,230,0.32)', 1.3]]) {
+    ctx.strokeStyle = col; ctx.lineWidth = lw;
+    for (let j = 0; j < 6; j++) {
+      ctx.beginPath(); ctx.moveTo(...PT(1.2 + j * 0.85 + dx, -1.2 - j * 0.3 + m + dy));
+      ctx.bezierCurveTo(...PT(1.6 + j * 0.9 + dx, -4.0 + m + dy), ...PT(0.4 + j * 0.8 + dx, -6.5 + m + dy), ...PT(0.6 + j * 0.55 + dx, -9.4 + j * 0.15 + m + dy));
+      ctx.stroke();
+    }
   }
+  { const sh = ctx.createRadialGradient(X(2.2), Y(-1.2 + m), 4, X(2.2), Y(-1.2 + m), 4.5 * PX);
+    sh.addColorStop(0, 'rgba(255,248,244,0.28)'); sh.addColorStop(1, 'rgba(255,248,244,0)');
+    ctx.fillStyle = sh; ctx.fillRect(X(-3), Y(3 + m), 12 * PX, 9 * PX); }
   ctx.lineWidth = 1.5;
   for (let z = -10.4; z > -14.5; z -= 0.5) { ctx.beginPath(); ctx.moveTo(...PT(-5.0, z + m)); ctx.quadraticCurveTo(...PT(-4.45, z - 0.18 + m), ...PT(-3.85, z + m)); ctx.stroke(); }
   ctx.lineCap = 'butt';
@@ -1728,7 +1753,7 @@ function drawAnat(S) {
 
   // oesophagus as continuous walls and lumen
   const y0 = Y(ZV), y1 = Y(zc), span = (y1 - y0) || 1;
-  const gL = ctx.createLinearGradient(0, y0, 0, y1), gR = ctx.createLinearGradient(0, y0, 0, y1), gM = ctx.createLinearGradient(0, y0, 0, y1);
+  const gL = ctx.createLinearGradient(0, y0, 0, y1), gR = ctx.createLinearGradient(0, y0, 0, y1), gM = ctx.createLinearGradient(0, y0, 0, y1), gLM = ctx.createLinearGradient(0, y0, 0, y1);
   for (const p of prof) {
     const tt = clamp((Y(p.z) - y0) / span, 0, 1), a = clamp(p.act, 0, 1);
     const lesW = clamp(p.bump * 3, 0, 1);
@@ -1739,6 +1764,7 @@ function drawAnat(S) {
     const wc = lesBl > 0 ? mixHex(bodyC, lc2, lesBl) : bodyC;
     gL.addColorStop(tt, wc);
     gR.addColorStop(tt, wc);
+    gLM.addColorStop(tt, mixHex(bodyC, '#6E2328', 0.22 + 0.1 * a));   // outer longitudinal layer: darker, follows the body's activation
     // acid coating after reflux: a tint that fades out with height rather than stopping at a line
     const lc = p.content === 'air' ? '#F4E4E0' : mix(COL.mucosa, COL.residue, S.residue * 0.6 * clamp((zc + 11 - p.z) / 5, 0, 1));
     gM.addColorStop(tt, lc);
@@ -1749,17 +1775,63 @@ function drawAnat(S) {
     for (let i = prof.length - 1; i >= 0; i--) ctx.lineTo(X(f2(prof[i])), Y(prof[i].z));
     ctx.closePath();
   };
-  poly(q => q.xc - q.r - q.w, q => q.xc - q.r); ctx.fillStyle = gL; ctx.fill();
-  poly(q => q.xc + q.r, q => q.xc + q.r + q.wR); ctx.fillStyle = gR; ctx.fill();
+  // soft contact shadow behind the whole oesophagus gives it depth against the mediastinum
+  ctx.save(); ctx.shadowColor = 'rgba(80,35,35,0.28)'; ctx.shadowBlur = 12; ctx.shadowOffsetX = 3; ctx.shadowOffsetY = 4;
+  poly(q => q.xc - q.r - q.w, q => q.xc + q.r + q.wR); ctx.fillStyle = gL; ctx.fill(); ctx.restore();
+  // the cut wall in layers, outside to in: longitudinal muscle, circular muscle (or LES), submucosa; then the mucosa
+  const LM = 0.26, CM = 0.84;   // layer boundaries as fractions of wall thickness from the outer surface
+  const wl = (q, f) => q.xc - q.r - q.w * (1 - f), wr = (q, f) => q.xc + q.r + q.wR * (1 - f);
+  poly(q => wl(q, 0), q => wl(q, LM)); ctx.fillStyle = gLM; ctx.fill();
+  poly(q => wr(q, LM), q => wr(q, 0)); ctx.fillStyle = gLM; ctx.fill();
+  poly(q => wl(q, LM), q => wl(q, CM)); ctx.fillStyle = gL; ctx.fill();
+  poly(q => wr(q, CM), q => wr(q, LM)); ctx.fillStyle = gR; ctx.fill();
+  poly(q => wl(q, CM), q => q.xc - q.r); ctx.fillStyle = '#F4D9D0'; ctx.fill();
+  poly(q => q.xc + q.r, q => wr(q, CM)); ctx.fillStyle = '#F4D9D0'; ctx.fill();
   poly(q => q.xc - q.r, q => q.xc + q.r); ctx.fillStyle = gM; ctx.fill();
+  // muscle fibre texture: circular fibres cut across (short transverse strokes), longitudinal fibres along the length.
+  // Positions follow the tissue (material coordinate a), so the texture moves with the wall as it shortens.
+  ctx.lineWidth = 0.8;
+  for (const q of prof) {
+    const ph = (q.a + 30) / 0.19;
+    if (ph - Math.floor(ph) > 0.36 || q.content === 'air') continue;
+    const y = Y(q.z), dark = Math.floor(ph) % 2 === 0;
+    ctx.strokeStyle = dark ? 'rgba(70,15,20,0.17)' : 'rgba(255,235,230,0.15)';
+    ctx.beginPath(); ctx.moveTo(X(wl(q, LM + 0.04)), y); ctx.lineTo(X(wl(q, CM - 0.04)), y); ctx.moveTo(X(wr(q, CM - 0.04)), y); ctx.lineTo(X(wr(q, LM + 0.04)), y); ctx.stroke();
+  }
+  for (const [f, col] of [[0.08, 'rgba(255,225,220,0.16)'], [0.15, 'rgba(70,15,20,0.14)'], [0.21, 'rgba(255,225,220,0.12)']]) {
+    ctx.strokeStyle = col; ctx.lineWidth = 0.8;
+    for (const side of [wl, wr]) { ctx.beginPath(); prof.forEach((q, i) => { const x = X(side(q, f)), y = Y(q.z); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke(); }
+  }
+  // mucosal folds: longitudinal ridges in the collapsed lumen that flatten out as it distends
+  ctx.lineWidth = 1;
+  for (const [off, ph0] of [[-0.55, 0.3], [0.5, 1.7], [-0.15, 2.9]]) {
+    for (const col of ['rgba(150,70,70,0.22)', 'rgba(255,240,236,0.3)']) {
+      ctx.strokeStyle = col; ctx.beginPath(); let on = false;
+      for (const q of prof) {
+        const vis = (1 - Math.max(q.fill, q.gasF)) * clamp((q.r - 0.15) / 0.2, 0, 1);
+        if (vis < 0.35 || q.content === 'air') { on = false; continue; }
+        const x = q.xc + q.r * (off + 0.08 * Math.sin(q.a * 2.1 + ph0)) + (col[5] === '2' ? 0.025 : 0);
+        on ? ctx.lineTo(X(x), Y(q.z)) : ctx.moveTo(X(x), Y(q.z)); on = true;
+      }
+      ctx.stroke();
+    }
+  }
   // the collapsed lumen: a slit down the middle of the mucosal core wherever nothing is passing
   ctx.strokeStyle = 'rgba(160,82,82,0.45)'; ctx.lineWidth = 1.2; ctx.beginPath();
   { let on = false; for (const q of prof) { const empty = q.fill < 0.15 && q.gasF < 0.15 && q.content !== 'air' && q.r > 0.12; if (empty) { on ? ctx.lineTo(X(q.xc), Y(q.z)) : ctx.moveTo(X(q.xc), Y(q.z)); on = true; } else on = false; } }
   ctx.stroke();
   const edge = (f, col, lw) => { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); prof.forEach((q, i) => { const x = X(f(q)), y = Y(q.z); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke(); };
-  edge(q => q.xc - q.r - q.w, 'rgba(110,40,45,0.4)', 1);
-  edge(q => q.xc + q.r + q.wR, 'rgba(110,40,45,0.4)', 1);
-  edge(q => q.xc - q.r - q.w * 0.55, 'rgba(255,255,255,0.22)', 1.5);
+  // lighting from the upper left: rim shadow on both outer edges (deeper on the right), a soft sheen across the left wall,
+  // and a wet specular line along the mucosal surface
+  ctx.save(); poly(q => q.xc - q.r - q.w, q => q.xc + q.r + q.wR); ctx.clip();
+  edge(q => q.xc - q.r - q.w, 'rgba(70,20,25,0.16)', 0.45 * PX);
+  edge(q => q.xc + q.r + q.wR, 'rgba(70,20,25,0.26)', 0.6 * PX);
+  ctx.restore();
+  edge(q => q.xc - q.r - q.w, 'rgba(110,40,45,0.45)', 1);
+  edge(q => q.xc + q.r + q.wR, 'rgba(110,40,45,0.45)', 1);
+  edge(q => wl(q, 0.45), 'rgba(255,245,240,0.2)', 2.2);
+  edge(q => q.xc - q.r + 0.02, 'rgba(255,255,255,0.38)', 1.1);
+  edge(q => q.xc + q.r - 0.02, 'rgba(255,255,255,0.16)', 1);
   // ---- lumen contents: one continuous body of fluid, drawn from the computed area and contents ----
   {
     const joinR = (S.h > 0.3 && !acidInSac) || streams.length > 0;   // fluid continues below the cardia (refluxate body or bolus jet)
@@ -1776,7 +1848,7 @@ function drawAnat(S) {
       for (const f of fl) {
         const tt = clamp((Y(f.q.z) - y0) / span, 0, 1);
         const c = f.gas ? gasC : bolusC.map((v, i) => Math.round(v + (acidC[i] - v) * clamp(f.q.cg, 0, 1)));
-        gF.addColorStop(tt, `rgba(${c[0]},${c[1]},${c[2]},${(0.93 * f.al).toFixed(3)})`);
+        gF.addColorStop(tt, `rgba(${c[0]},${c[1]},${c[2]},${((f.gas ? 0.9 : f.q.cg > 0.5 ? 0.9 : 0.8) * f.al).toFixed(3)})`);
       }
       const fpoly = () => {
         ctx.beginPath();
